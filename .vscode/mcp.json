@@ -1,0 +1,24 @@
+{
+  // Build Room MCP servers for VS Code. Change the URL to your team's Build Room server.
+  "inputs": [
+    {
+      "type": "promptString",
+      "id": "buildroom-agent-token",
+      "description": "Build Room VS Code agent token (from 'buildroom add-member')",
+      "password": true
+    }
+  ],
+  "servers": {
+    "buildroom": {
+      "type": "http",
+      "url": "http://localhost:8080/mcp",
+      "headers": {
+        "Authorization": "Bearer ${input:buildroom-agent-token}"
+      }
+    },
+    "github": {
+      "type": "http",
+      "url": "https://api.githubcopilot.com/mcp/"
+    }
+  }
+}

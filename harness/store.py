@@ -1,0 +1,240 @@
+"""SQLite storage: an append-only event log (the "diary") plus current-state tables.
+
+Every state change is written in the same transaction as the event that describes it,
+so the dashboard/Channel can rebuild everything from the event log.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS members (
+    name TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    human_token_hash TEXT NOT NULL UNIQUE,
+    agent_token_hash TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    idea TEXT NOT NULL,
+    repo_url TEXT NOT NULL,
+    base_branch TEXT NOT NULL,
+    branch TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    status TEXT NOT NULL,
+    current_stage TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES runs(id),
+    stage TEXT NOT NULL,
+    status TEXT NOT NULL,
+    requested_at TEXT NOT NULL,
+    decided_by TEXT,
+    decided_at TEXT,
+    comment TEXT
+);
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT,
+    type TEXT NOT NULL,
+    stage TEXT,
+    actor TEXT NOT NULL,
+    actor_kind TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    idempotency_key TEXT UNIQUE
+);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id, id);
+CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(run_id, status);
+"""
+
+
+def now() -> str:
+    return datetime.now(UTC).isoformat(timespec="seconds")
+
+
+class Store:
+    def __init__(self, db_path: Path | str):
+        if db_path != ":memory:":
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+        self._conn = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA foreign_keys=ON")
+        self._conn.executescript(SCHEMA)
+        self._lock = threading.RLock()
+        # Optional function applied to every event payload (JSON text) before it is stored.
+        self.masker: Callable[[str], str] | None = None
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        """Serialized write transaction."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._conn
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            else:
+                self._conn.execute("COMMIT")
+
+    def _query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(sql, params).fetchall()
+
+    # ---------------------------------------------------------------- events
+    def append_event(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        type: str,
+        actor: str,
+        actor_kind: str,
+        run_id: str | None = None,
+        stage: str | None = None,
+        payload: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        """Append an event. Returns (event, created). With an idempotency key that was
+        already used, the existing event is returned and nothing new is written."""
+        if idempotency_key:
+            row = conn.execute("SELECT * FROM events WHERE idempotency_key = ?", (idempotency_key,)).fetchone()
+            if row:
+                return _event(row), False
+        payload_text = json.dumps(payload or {})
+        if self.masker:
+            payload_text = self.masker(payload_text)
+        cur = conn.execute(
+            "INSERT INTO events (run_id, type, stage, actor, actor_kind, payload, created_at, idempotency_key)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (run_id, type, stage, actor, actor_kind, payload_text, now(), idempotency_key),
+        )
+        row = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return _event(row), True
+
+    def log_event(self, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+        with self.tx() as conn:
+            return self.append_event(conn, **kwargs)
+
+    def has_event(self, idempotency_key: str) -> bool:
+        return bool(self._query("SELECT 1 FROM events WHERE idempotency_key = ?", (idempotency_key,)))
+
+    def events_after(self, after_id: int, run_id: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
+        if run_id:
+            rows = self._query(
+                "SELECT * FROM events WHERE id > ? AND run_id = ? ORDER BY id LIMIT ?", (after_id, run_id, limit)
+            )
+        else:
+            rows = self._query("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?", (after_id, limit))
+        return [_event(r) for r in rows]
+
+    # ------------------------------------------------------------------ runs
+    def insert_run(self, conn: sqlite3.Connection, run: dict[str, Any]) -> None:
+        conn.execute(
+            "INSERT INTO runs (id, title, idea, repo_url, base_branch, branch, owner, status, current_stage, data,"
+            " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                run["id"], run["title"], run["idea"], run["repo_url"], run["base_branch"], run["branch"],
+                run["owner"], run["status"], run["current_stage"], json.dumps(run["data"]), now(), now(),
+            ),
+        )
+
+    def update_run(self, conn: sqlite3.Connection, run: dict[str, Any]) -> None:
+        conn.execute(
+            "UPDATE runs SET status = ?, current_stage = ?, data = ?, updated_at = ? WHERE id = ?",
+            (run["status"], run["current_stage"], json.dumps(run["data"]), now(), run["id"]),
+        )
+
+    def get_run(self, run_id: str, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+        if conn is not None:
+            row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        else:
+            rows = self._query("SELECT * FROM runs WHERE id = ?", (run_id,))
+            row = rows[0] if rows else None
+        return _run(row) if row else None
+
+    def list_runs(self, limit: int = 100) -> list[dict[str, Any]]:
+        return [_run(r) for r in self._query("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,))]
+
+    # ------------------------------------------------------------- approvals
+    def insert_approval(self, conn: sqlite3.Connection, run_id: str, stage: str) -> int:
+        cur = conn.execute(
+            "INSERT INTO approvals (run_id, stage, status, requested_at) VALUES (?, ?, 'pending', ?)",
+            (run_id, stage, now()),
+        )
+        return int(cur.lastrowid)
+
+    def decide_approval(
+        self, conn: sqlite3.Connection, approval_id: int, status: str, decided_by: str, comment: str | None
+    ) -> None:
+        conn.execute(
+            "UPDATE approvals SET status = ?, decided_by = ?, decided_at = ?, comment = ? WHERE id = ?",
+            (status, decided_by, now(), comment, approval_id),
+        )
+
+    def get_approval(self, approval_id: int, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+        sql, params = "SELECT * FROM approvals WHERE id = ?", (approval_id,)
+        row = conn.execute(sql, params).fetchone() if conn is not None else next(iter(self._query(sql, params)), None)
+        return dict(row) if row else None
+
+    def approvals_for_run(self, run_id: str) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._query("SELECT * FROM approvals WHERE run_id = ? ORDER BY id", (run_id,))]
+
+    def pending_approval(self, run_id: str, conn: sqlite3.Connection | None = None) -> dict[str, Any] | None:
+        sql = "SELECT * FROM approvals WHERE run_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1"
+        row = conn.execute(sql, (run_id,)).fetchone() if conn is not None else next(
+            iter(self._query(sql, (run_id,))), None
+        )
+        return dict(row) if row else None
+
+    # --------------------------------------------------------------- members
+    def upsert_member(self, name: str, role: str, human_token_hash: str, agent_token_hash: str) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO members (name, role, human_token_hash, agent_token_hash, created_at)"
+                " VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET role = excluded.role,"
+                " human_token_hash = excluded.human_token_hash, agent_token_hash = excluded.agent_token_hash",
+                (name, role, human_token_hash, agent_token_hash, now()),
+            )
+
+    def member_by_token_hash(self, token_hash: str, kind: str) -> dict[str, Any] | None:
+        column = "human_token_hash" if kind == "human" else "agent_token_hash"
+        rows = self._query(f"SELECT name, role FROM members WHERE {column} = ?", (token_hash,))
+        return dict(rows[0]) if rows else None
+
+    def list_members(self) -> list[dict[str, Any]]:
+        return [dict(r) for r in self._query("SELECT name, role, created_at FROM members ORDER BY name")]
+
+    def remove_member(self, name: str) -> bool:
+        with self.tx() as conn:
+            return conn.execute("DELETE FROM members WHERE name = ?", (name,)).rowcount > 0
+
+
+def _event(row: sqlite3.Row) -> dict[str, Any]:
+    event = dict(row)
+    event["payload"] = json.loads(event["payload"])
+    return event
+
+
+def _run(row: sqlite3.Row) -> dict[str, Any]:
+    run = dict(row)
+    run["data"] = json.loads(run["data"])
+    return run

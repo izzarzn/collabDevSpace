@@ -1,0 +1,96 @@
+# Build Room pipeline: the stages every feature build goes through.
+# The harness enforces this file. Agents cannot skip a stage, skip a gate,
+# or leave a stage before its "requires" items are satisfied.
+name: idea-to-pull-request
+
+stages:
+  - id: intake
+    title: Intake
+    agent: conductor
+
+  - id: repo_scan
+    title: Learn the repo
+    agent: repo-scout
+    requires: [repo_profile]
+
+  - id: scope
+    title: Scope check
+    agent: scoper
+    requires: [scope_ready]
+
+  - id: spec
+    title: Write spec
+    agent: scoper
+    requires: [spec]
+
+  # Spec approval gate. Delete this block to use 2 gates (then set gate_plan on_reject to spec).
+  - id: gate_spec
+    title: Spec approval
+    gate: true
+    permission: approve_gate
+    on_reject: spec
+
+  - id: plan
+    title: Plan and tasks
+    agent: planner
+    requires: [plan]
+
+  - id: gate_plan
+    title: Plan approval
+    gate: true
+    permission: approve_gate
+    on_reject: plan
+
+  - id: build
+    title: Build (tests first)
+    agent: builder
+
+  - id: quality
+    title: Quality checks
+    agent: fixer
+    requires: [checks_passed]
+
+  - id: review
+    title: AI review
+    agent: reviewer
+    requires: [review_passed]
+
+  - id: pull_request
+    title: Pull request
+    agent: releaser
+    requires: [pull_request]
+
+  - id: gate_release
+    title: Release approval
+    gate: true
+    permission: approve_release
+    on_reject: build
+
+  - id: done
+    title: Done
+
+# Where a change request sends the build back to.
+change_request_stage: spec
+
+scope:
+  max_question_rounds: 2
+  max_questions_per_round: 5
+  max_acceptance_criteria: 5
+  max_tasks: 8
+  max_changed_files: 10
+  # The idea cannot proceed while any of these are unclear.
+  required_checks: [who, what, where, done]
+
+checks:
+  max_retries: 3
+  timeout_seconds: 900
+  # Checks that must pass. A required check with no command detected fails.
+  required: [build, test]
+  # Checks that run when a command/tool is available, and are skipped otherwise.
+  optional: [lint, secrets]
+
+roles:
+  viewer: [view, comment]
+  builder: [view, comment, start_run, request_change, resume_run]
+  approver: [view, comment, start_run, request_change, resume_run, approve_gate]
+  release_manager: [view, comment, start_run, request_change, resume_run, approve_gate, approve_release]
