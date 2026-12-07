@@ -3,12 +3,16 @@ from __future__ import annotations
 import pytest
 
 from harness.policy import HarnessError, PermissionDenied
-from harness.scope import AcceptanceCriterion, Question, Task
+from harness.scope import AcceptanceCriterion, Analysis, Question, Task
 
 CLEAR = {k: True for k in ("who", "what", "where", "data", "rules", "done", "size")}
 PASS = {"passed": True, "summary": "All checks passed.", "results": []}
 FAIL = {"passed": False, "summary": "Failed: test.", "results": [{"name": "test", "status": "failed"}]}
 REVIEW_OK = {"acceptance_criteria_tested": True, "conventions_followed": True, "security_ok": True, "no_secrets": True}
+SPEC_KIT = {"initialized": True, "constitution": True, "agents_md": True,
+            "commands": ["analyze", "clarify", "implement", "plan", "specify", "tasks"]}
+PROFILE = {"stack": ["node"], "commands": {}, "spec_kit": SPEC_KIT}
+ANALYSIS_OK = Analysis(critical=0, high=0, constitution_ok=True, summary="Consistent.")
 
 
 def start(engine, people):
@@ -27,20 +31,20 @@ def pass_spec_gate(engine, people, run_id):
 def to_gate_plan(engine, people, run_id):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "intake")
-    engine.save_repo_profile(agent, run_id, {"stack": ["node"], "commands": {}}, "abc1234")
+    engine.save_repo_profile(agent, run_id, PROFILE, "abc1234")
     engine.advance(agent, run_id, "repo_scan")
     assert engine.assess(agent, run_id, CLEAR, [])["decision"] == "proceed"
     engine.advance(agent, run_id, "scope")
-    engine.submit_spec(agent, run_id, "specs/leave/spec.md", [
+    engine.submit_spec(agent, run_id, f"specs/{run_id}/spec.md", [
         AcceptanceCriterion(id="AC-1", text="Balance is shown per leave type"),
         AcceptanceCriterion(id="AC-2", text="Zero balance shows a warning"),
     ])
     engine.advance(agent, run_id, "spec")
     pass_spec_gate(engine, people, run_id)
-    engine.submit_plan(agent, run_id, "specs/leave/plan.md", [
+    engine.submit_plan(agent, run_id, f"specs/{run_id}/plan.md", [
         Task(id="T1", title="Add balance API client", ac_ids=["AC-1"]),
         Task(id="T2", title="Render widget with warning", ac_ids=["AC-1", "AC-2"]),
-    ])
+    ], f"specs/{run_id}/tasks.md", ANALYSIS_OK)
     engine.advance(agent, run_id, "plan")
     return engine.store.get_run(run_id)
 
@@ -183,7 +187,7 @@ def test_scope_questions_then_assumptions(engine, people):
     run_id = start(engine, people)
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "intake")
-    engine.save_repo_profile(agent, run_id, {"stack": ["node"], "commands": {}}, "abc1234")
+    engine.save_repo_profile(agent, run_id, PROFILE, "abc1234")
     engine.advance(agent, run_id, "repo_scan")
     vague = {**CLEAR, "who": False, "where": False}
 
@@ -209,20 +213,21 @@ def test_spec_and_plan_size_limits(engine, people):
     run_id = start(engine, people)
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "intake")
-    engine.save_repo_profile(agent, run_id, {"stack": ["node"], "commands": {}}, "abc1234")
+    engine.save_repo_profile(agent, run_id, PROFILE, "abc1234")
     engine.advance(agent, run_id, "repo_scan")
     engine.assess(agent, run_id, CLEAR, [])
     engine.advance(agent, run_id, "scope")
     too_many = [AcceptanceCriterion(id=f"AC-{i}", text=f"Criterion number {i}") for i in range(1, 8)]
     with pytest.raises(HarnessError, match="slices"):
-        engine.submit_spec(agent, run_id, "specs/x/spec.md", too_many)
+        engine.submit_spec(agent, run_id, f"specs/{run_id}/spec.md", too_many)
     with pytest.raises(HarnessError, match="relative path"):
         engine.submit_spec(agent, run_id, "../outside.md", too_many[:2])
-    engine.submit_spec(agent, run_id, "specs/x/spec.md", too_many[:2])
+    engine.submit_spec(agent, run_id, f"specs/{run_id}/spec.md", too_many[:2])
     engine.advance(agent, run_id, "spec")
     pass_spec_gate(engine, people, run_id)
     with pytest.raises(HarnessError, match="Not covered"):
-        engine.submit_plan(agent, run_id, "specs/x/plan.md", [Task(id="T1", title="Only one", ac_ids=["AC-1"])])
+        engine.submit_plan(agent, run_id, f"specs/{run_id}/plan.md", [Task(id="T1", title="Only one", ac_ids=["AC-1"])],
+                           f"specs/{run_id}/tasks.md", ANALYSIS_OK)
 
 
 def test_viewer_cannot_start_run(engine, people):

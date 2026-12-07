@@ -3,22 +3,28 @@
 from __future__ import annotations
 
 import asyncio
+import functools
+import inspect
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import anyio
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
 from .checks import run_checks
 from .config import Settings
 from .policy import HarnessError, Member
 from .repo import detect_profile, sync_workspace, validate_repo_url
-from .scope import AcceptanceCriterion, Question, Task
+from .scope import AcceptanceCriterion, Analysis, Question, Task
 from .workflow import Engine
 
 INSTRUCTIONS = """Build Room harness. Every feature build is a run that moves through fixed stages.
-Always call get_run first and follow its next_step. Never skip stages or approvals.
-You cannot approve gates, merge, or push to the default branch: humans do that."""
+Always call get_run first and follow its next_step. Only call the tools in policy.allowed_tools:
+other calls are blocked, and repeated rejected calls or an exhausted tool budget escalate the run.
+Never skip stages or approvals. You cannot approve gates, merge, or push to the default branch: humans do that."""
 
 
 class Answer(BaseModel):
@@ -43,8 +49,40 @@ def _member(ctx: Context) -> Member:
     return member
 
 
+def _readable_errors(fn: Callable) -> Callable:
+    """Harness rule violations must reach the agent with their message (what to do next).
+    The MCP library hides the text of unexpected exceptions, so they are re-raised as ToolError."""
+    if inspect.iscoroutinefunction(fn):
+        @functools.wraps(fn)
+        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return await fn(*args, **kwargs)
+            except HarnessError as e:
+                raise ToolError(str(e)) from e
+        return async_wrapper
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except HarnessError as e:
+            raise ToolError(str(e)) from e
+    return wrapper
+
+
+class _ToolRegistry:
+    """Registers every Build Room tool with readable errors."""
+
+    def __init__(self, server: MCPServer):
+        self.server = server
+
+    def tool(self) -> Callable[[Callable], Any]:
+        return lambda fn: self.server.tool()(_readable_errors(fn))
+
+
 def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
-    mcp = MCPServer(name="buildroom", title="Build Room", instructions=INSTRUCTIONS, version="0.1.0")
+    server = MCPServer(name="buildroom", title="Build Room", instructions=INSTRUCTIONS, version="0.1.0")
+    mcp = _ToolRegistry(server)
     locks: dict[str, asyncio.Lock] = {}
 
     def owned_run(member: Member, run_id: str) -> dict[str, Any]:
@@ -54,6 +92,20 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         if run["owner"] != member.name:
             engine._deny(member, "act on another member's build", f"Run '{run_id}' belongs to {run['owner']}.", run_id)
         return run
+
+    @contextmanager
+    def policy(member: Member, run_id: str, tool: str) -> Iterator[None]:
+        """Stage tool allow-list, tool budget and consecutive-error limit around one tool call."""
+        try:
+            engine.guard_tool(member, run_id, tool)
+            yield
+        except HarnessError as e:
+            if engine.note_tool_error(member, run_id, tool, str(e)):
+                raise HarnessError(f"{e} Too many rejected calls in a row: the run is escalated. "
+                                   "Stop and tell the user.") from e
+            raise
+        else:
+            engine.note_tool_success(run_id)
 
     @mcp.tool()
     def start_run(title: str, idea: str, repo_url: str, ctx: Context, base_branch: str = "main",
@@ -66,9 +118,11 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
 
     @mcp.tool()
     def get_run(run_id: str, ctx: Context) -> dict[str, Any]:
-        """Current state of a build: stage, status, missing requirements, pending approval and next_step."""
-        _member(ctx)
-        return engine.view(run_id)
+        """Current state of a build: stage, status, missing requirements, pending approval, next_step and
+        policy (allowed_tools, Spec Kit commands, feature_dir, tool budget)."""
+        member = _member(ctx)
+        with policy(member, run_id, "get_run"):
+            return engine.view(run_id)
 
     @mcp.tool()
     def list_runs(ctx: Context, only_mine: bool = True) -> list[dict[str, Any]]:
@@ -81,22 +135,26 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
 
     @mcp.tool()
     async def scan_repo(run_id: str, ctx: Context) -> dict[str, Any]:
-        """Clone the repo on the Build Room server and detect its stack and build/test/lint commands."""
+        """Clone the repo on the Build Room server and detect its stack, build/test/lint commands and
+        Spec Kit setup (spec_kit)."""
         member = _member(ctx)
         run = owned_run(member, run_id)
-        dest = settings.workspaces_dir / run_id
-        sha = await anyio.to_thread.run_sync(sync_workspace, run["repo_url"], dest, run["base_branch"], settings.git_token)
-        profile = await anyio.to_thread.run_sync(detect_profile, dest)
-        engine.save_repo_profile(member, run_id, profile, sha)
-        return {"profile": profile, "base_sha": sha, "next_step": engine.view(run_id)["next_step"]}
+        with policy(member, run_id, "scan_repo"):
+            dest = settings.workspaces_dir / run_id
+            sha = await anyio.to_thread.run_sync(sync_workspace, run["repo_url"], dest, run["base_branch"],
+                                                 settings.git_token)
+            profile = await anyio.to_thread.run_sync(detect_profile, dest)
+            engine.save_repo_profile(member, run_id, profile, sha)
+            return {"profile": profile, "base_sha": sha, "next_step": engine.view(run_id)["next_step"]}
 
     @mcp.tool()
     def save_conventions(run_id: str, summary: str, ctx: Context) -> dict[str, Any]:
-        """Record the repo's conventions (naming, folder layout, test style) found by reading sample files."""
+        """Record the repo's conventions (naming, folder layout, test style, constitution principles)."""
         member = _member(ctx)
         owned_run(member, run_id)
-        engine.save_conventions(member, run_id, summary)
-        return {"next_step": engine.view(run_id)["next_step"]}
+        with policy(member, run_id, "save_conventions"):
+            engine.save_conventions(member, run_id, summary)
+            return {"next_step": engine.view(run_id)["next_step"]}
 
     @mcp.tool()
     def assess_scope(run_id: str, checklist: dict[str, bool], ctx: Context,
@@ -106,7 +164,8 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         Returns the decision: proceed, ask, slice or assume."""
         member = _member(ctx)
         owned_run(member, run_id)
-        return engine.assess(member, run_id, checklist, questions or [])
+        with policy(member, run_id, "assess_scope"):
+            return engine.assess(member, run_id, checklist, questions or [])
 
     @mcp.tool()
     def record_clarifications(run_id: str, ctx: Context, answers: list[Answer] | None = None,
@@ -114,43 +173,51 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         """Save the builder's answers and any assumptions (recommended answers used without asking)."""
         member = _member(ctx)
         owned_run(member, run_id)
-        return engine.record_clarifications(
-            member, run_id, [a.model_dump() for a in answers or []], assumptions or []
-        )
+        with policy(member, run_id, "record_clarifications"):
+            return engine.record_clarifications(
+                member, run_id, [a.model_dump() for a in answers or []], assumptions or []
+            )
 
     @mcp.tool()
     def submit_spec(run_id: str, spec_path: str, acceptance_criteria: list[AcceptanceCriterion],
-                    ctx: Context) -> dict[str, Any]:
-        """Register the spec file (relative path in the repo) and its acceptance criteria (ids AC-1, AC-2...)."""
+                    ctx: Context, open_clarifications: int = 0) -> dict[str, Any]:
+        """Register the Spec Kit spec (<feature_dir>/spec.md) and its acceptance criteria (ids AC-1, AC-2...).
+        open_clarifications = number of [NEEDS CLARIFICATION] markers still in the spec."""
         member = _member(ctx)
         owned_run(member, run_id)
-        return engine.submit_spec(member, run_id, spec_path, acceptance_criteria)
+        with policy(member, run_id, "submit_spec"):
+            return engine.submit_spec(member, run_id, spec_path, acceptance_criteria, open_clarifications)
 
     @mcp.tool()
-    def submit_plan(run_id: str, plan_path: str, tasks: list[Task], ctx: Context) -> dict[str, Any]:
-        """Register the plan file and its tasks. Every task links to acceptance criteria and every
-        acceptance criterion must be covered by a task."""
+    def submit_plan(run_id: str, plan_path: str, tasks: list[Task], ctx: Context, tasks_path: str | None = None,
+                    analysis: Analysis | None = None) -> dict[str, Any]:
+        """Register the Spec Kit plan (<feature_dir>/plan.md), tasks file (<feature_dir>/tasks.md), its tasks and
+        the /speckit.analyze result. Every task links to acceptance criteria and every acceptance criterion
+        must be covered by a task."""
         member = _member(ctx)
         owned_run(member, run_id)
-        return engine.submit_plan(member, run_id, plan_path, tasks)
+        with policy(member, run_id, "submit_plan"):
+            return engine.submit_plan(member, run_id, plan_path, tasks, tasks_path, analysis)
 
     @mcp.tool()
     def advance_stage(run_id: str, from_stage: str, ctx: Context, summary: str = "") -> dict[str, Any]:
         """Finish the current stage and move to the next one. Safe to retry."""
         member = _member(ctx)
         owned_run(member, run_id)
-        return engine.advance(member, run_id, from_stage, summary)
+        with policy(member, run_id, "advance_stage"):
+            return engine.advance(member, run_id, from_stage, summary)
 
     @mcp.tool()
     async def wait_for_approval(run_id: str, ctx: Context, timeout_seconds: int = 45) -> dict[str, Any]:
         """Wait while a human decides at an approval gate. Call again while status is still waiting_approval."""
-        _member(ctx)
-        deadline = anyio.current_time() + max(5, min(timeout_seconds, 55))
-        while True:
-            state = engine.approval_status(run_id)
-            if state["status"] != "waiting_approval" or anyio.current_time() >= deadline:
-                return state
-            await anyio.sleep(2)
+        member = _member(ctx)
+        with policy(member, run_id, "wait_for_approval"):
+            deadline = anyio.current_time() + max(5, min(timeout_seconds, 55))
+            while True:
+                state = engine.approval_status(run_id)
+                if state["status"] != "waiting_approval" or anyio.current_time() >= deadline:
+                    return state
+                await anyio.sleep(2)
 
     @mcp.tool()
     async def run_quality_checks(run_id: str, commit_sha: str, ctx: Context) -> dict[str, Any]:
@@ -158,17 +225,19 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         Failed runs use up fix attempts; when they run out the build is escalated to a human."""
         member = _member(ctx)
         owned_run(member, run_id)
-        lock = locks.setdefault(run_id, asyncio.Lock())
-        async with lock:
-            run = engine.checks_context(run_id)
-            dest = settings.workspaces_dir / run_id
-            sha = await anyio.to_thread.run_sync(
-                sync_workspace, run["repo_url"], dest, run["branch"], settings.git_token, commit_sha.strip().lower()
-            )
-            outcome = await anyio.to_thread.run_sync(
-                run_checks, dest, run["data"]["repo_profile"], engine.pipeline.checks, settings.secret_values()
-            )
-            return engine.record_checks(member, run_id, sha, outcome)
+        with policy(member, run_id, "run_quality_checks"):
+            lock = locks.setdefault(run_id, asyncio.Lock())
+            async with lock:
+                run = engine.checks_context(run_id)
+                dest = settings.workspaces_dir / run_id
+                sha = await anyio.to_thread.run_sync(
+                    sync_workspace, run["repo_url"], dest, run["branch"], settings.git_token,
+                    commit_sha.strip().lower()
+                )
+                outcome = await anyio.to_thread.run_sync(
+                    run_checks, dest, run["data"]["repo_profile"], engine.pipeline.checks, settings.secret_values()
+                )
+                return engine.record_checks(member, run_id, sha, outcome)
 
     @mcp.tool()
     def submit_review(run_id: str, checklist: ReviewChecklist, ctx: Context,
@@ -176,22 +245,25 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         """Record the review result. Any false item sends the build back to the build stage with the findings."""
         member = _member(ctx)
         owned_run(member, run_id)
-        return engine.submit_review(member, run_id, checklist.model_dump(), findings or [])
+        with policy(member, run_id, "submit_review"):
+            return engine.submit_review(member, run_id, checklist.model_dump(), findings or [])
 
     @mcp.tool()
     def record_pull_request(run_id: str, url: str, number: int, ctx: Context) -> dict[str, Any]:
         """Record the pull request for this build. Each build has exactly one pull request."""
         member = _member(ctx)
         owned_run(member, run_id)
-        return engine.record_pull_request(member, run_id, url, number)
+        with policy(member, run_id, "record_pull_request"):
+            return engine.record_pull_request(member, run_id, url, number)
 
     @mcp.tool()
     def log_progress(run_id: str, message: str, ctx: Context) -> str:
         """Post a short progress note that the team sees live (e.g. 'Writing tests for AC-2')."""
         member = _member(ctx)
         owned_run(member, run_id)
-        engine.note(member, run_id, message)
-        return "ok"
+        with policy(member, run_id, "log_progress"):
+            engine.note(member, run_id, message)
+            return "ok"
 
     @mcp.tool()
     def escalate(run_id: str, reason: str, ctx: Context) -> str:
@@ -201,4 +273,4 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         engine.escalate(member, run_id, reason)
         return "Escalated. Stop working on this build until a human resumes it."
 
-    return mcp
+    return server

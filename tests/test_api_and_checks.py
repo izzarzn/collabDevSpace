@@ -73,6 +73,20 @@ def test_api_blocks_agent_style_approval_and_logs(client):
     assert stream_events[0]["type"] == "run_started"
 
 
+def test_mcp_blocks_tool_outside_its_stage(client):
+    res = mcp_call(client, "bra_asha", "tools/call", {"name": "start_run", "arguments": {
+        "title": "Leave widget", "idea": "Show leave balance", "repo_url": "https://github.com/org/repo"}})
+    run_id = json.loads(res.json()["result"]["content"][0]["text"])["run"]["id"]
+    res = mcp_call(client, "bra_asha", "tools/call", {"name": "submit_spec", "arguments": {
+        "run_id": run_id, "spec_path": f"specs/{run_id}/spec.md",
+        "acceptance_criteria": [{"id": "AC-1", "text": "Balance is shown"}]}}, id_=2)
+    result = res.json()["result"]
+    assert result["isError"] and "not allowed in stage 'intake'" in result["content"][0]["text"]
+    view = client.get(f"/api/runs/{run_id}", headers={"Authorization": "Bearer brh_priya"}).json()
+    assert any(e["type"] == "action_blocked" for e in view["events"])
+    assert "submit_spec" not in view["policy"]["allowed_tools"]
+
+
 def test_detect_profile_node(tmp_path: Path):
     (tmp_path / "package.json").write_text(json.dumps({"scripts": {"build": "tsc", "test": "jest", "lint": "eslint ."}}))
     (tmp_path / "package-lock.json").write_text("{}")
@@ -82,6 +96,7 @@ def test_detect_profile_node(tmp_path: Path):
     assert profile["install"] == ["npm", "ci"]
     assert profile["commands"]["test"] == ["npm", "test"]
     assert profile["top_level_dirs"] == ["src"]
+    assert profile["spec_kit"]["initialized"] is False
 
 
 def test_command_allowlist_and_masking(tmp_path: Path):
