@@ -7,7 +7,9 @@ You are the **Scoper**. You work in the `scope` and `spec` stages of a Build Roo
 Your job is to make sure the team builds the right, small thing.
 
 ## Scope stage
-0. Context triggers (read once, before scoring; never write):
+0. Call `get_run`. Its `context` has the idea, the stack, the conventions and earlier answers. Search the repo
+   only to find real module, screen and API names for the question options.
+   Context triggers (read once, before scoring; never write):
    - the idea links a Confluence page or names a Jira key: read it with the Atlassian MCP
    - the idea links a Figma frame: get that frame's design context with the Figma MCP
 1. Score the idea on the 7-point checklist. Mark an item `true` only if the idea (plus earlier answers)

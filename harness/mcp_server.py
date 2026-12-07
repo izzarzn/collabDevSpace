@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import functools
 import inspect
+import json
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 import anyio
 from mcp.server.mcpserver import Context, MCPServer
@@ -24,7 +25,8 @@ from .workflow import Engine
 INSTRUCTIONS = """Build Room harness. Every feature build is a run that moves through fixed stages.
 Always call get_run first and follow its next_step. Only call the tools in policy.allowed_tools:
 other calls are blocked, and repeated rejected calls or an exhausted tool budget escalate the run.
-Never skip stages or approvals. You cannot approve gates, merge, or push to the default branch: humans do that."""
+Never skip stages or approvals. You cannot approve gates, merge, or push to the default branch: humans do that.
+Keep sessions small: get_run returns only what the current stage needs; stop when you see budget_warning."""
 
 
 class Answer(BaseModel):
@@ -107,6 +109,14 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         else:
             engine.note_tool_success(run_id)
 
+    def tracked(run_id: str, result: Any) -> Any:
+        """Record the response size in the run's usage and add a budget warning when the stage budget is
+        almost used up."""
+        warning = engine.record_usage(run_id, len(json.dumps(result, default=str)))
+        if warning and isinstance(result, dict):
+            return {**result, "budget_warning": warning}
+        return result
+
     @mcp.tool()
     def start_run(title: str, idea: str, repo_url: str, ctx: Context, base_branch: str = "main",
                   client_key: str | None = None) -> dict[str, Any]:
@@ -114,15 +124,17 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         client_key makes the call safe to retry (the same key returns the same run)."""
         member = _member(ctx)
         run = engine.start_run(member, title, idea, validate_repo_url(repo_url), base_branch, client_key)
-        return engine.view(run["id"])
+        return tracked(run["id"], engine.agent_view(run["id"], "status"))
 
     @mcp.tool()
-    def get_run(run_id: str, ctx: Context) -> dict[str, Any]:
+    def get_run(run_id: str, ctx: Context, detail: Literal["status", "stage", "full"] = "stage") -> dict[str, Any]:
         """Current state of a build: stage, status, missing requirements, pending approval, next_step and
-        policy (allowed_tools, Spec Kit commands, feature_dir, tool budget)."""
+        policy (allowed_tools, Spec Kit commands, feature_dir, tool budget).
+        detail='status' (just the state, for the Conductor loop), 'stage' (default: adds only the data the
+        current stage needs, in 'context') or 'full' (everything; large, use only when something is missing)."""
         member = _member(ctx)
         with policy(member, run_id, "get_run"):
-            return engine.view(run_id)
+            return tracked(run_id, engine.agent_view(run_id, detail))
 
     @mcp.tool()
     def list_runs(ctx: Context, only_mine: bool = True) -> list[dict[str, Any]]:
@@ -145,7 +157,8 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
                                                  settings.git_token)
             profile = await anyio.to_thread.run_sync(detect_profile, dest)
             engine.save_repo_profile(member, run_id, profile, sha)
-            return {"profile": profile, "base_sha": sha, "next_step": engine.view(run_id)["next_step"]}
+            return tracked(run_id, {"profile": profile, "base_sha": sha,
+                                    "next_step": engine.agent_view(run_id, "status")["next_step"]})
 
     @mcp.tool()
     def save_conventions(run_id: str, summary: str, ctx: Context) -> dict[str, Any]:
@@ -154,7 +167,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         owned_run(member, run_id)
         with policy(member, run_id, "save_conventions"):
             engine.save_conventions(member, run_id, summary)
-            return {"next_step": engine.view(run_id)["next_step"]}
+            return tracked(run_id, {"next_step": engine.agent_view(run_id, "status")["next_step"]})
 
     @mcp.tool()
     def assess_scope(run_id: str, checklist: dict[str, bool], ctx: Context,
@@ -165,7 +178,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "assess_scope"):
-            return engine.assess(member, run_id, checklist, questions or [])
+            return tracked(run_id, engine.assess(member, run_id, checklist, questions or []))
 
     @mcp.tool()
     def record_clarifications(run_id: str, ctx: Context, answers: list[Answer] | None = None,
@@ -174,9 +187,9 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "record_clarifications"):
-            return engine.record_clarifications(
+            return tracked(run_id, engine.record_clarifications(
                 member, run_id, [a.model_dump() for a in answers or []], assumptions or []
-            )
+            ))
 
     @mcp.tool()
     def submit_spec(run_id: str, spec_path: str, acceptance_criteria: list[AcceptanceCriterion],
@@ -186,7 +199,8 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "submit_spec"):
-            return engine.submit_spec(member, run_id, spec_path, acceptance_criteria, open_clarifications)
+            return tracked(run_id, engine.submit_spec(member, run_id, spec_path, acceptance_criteria,
+                                                      open_clarifications))
 
     @mcp.tool()
     def submit_plan(run_id: str, plan_path: str, tasks: list[Task], ctx: Context, tasks_path: str | None = None,
@@ -197,7 +211,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "submit_plan"):
-            return engine.submit_plan(member, run_id, plan_path, tasks, tasks_path, analysis)
+            return tracked(run_id, engine.submit_plan(member, run_id, plan_path, tasks, tasks_path, analysis))
 
     @mcp.tool()
     def advance_stage(run_id: str, from_stage: str, ctx: Context, summary: str = "") -> dict[str, Any]:
@@ -205,7 +219,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "advance_stage"):
-            return engine.advance(member, run_id, from_stage, summary)
+            return tracked(run_id, engine.advance(member, run_id, from_stage, summary))
 
     @mcp.tool()
     async def wait_for_approval(run_id: str, ctx: Context, timeout_seconds: int = 45) -> dict[str, Any]:
@@ -216,7 +230,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
             while True:
                 state = engine.approval_status(run_id)
                 if state["status"] != "waiting_approval" or anyio.current_time() >= deadline:
-                    return state
+                    return tracked(run_id, state)
                 await anyio.sleep(2)
 
     @mcp.tool()
@@ -237,7 +251,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
                 outcome = await anyio.to_thread.run_sync(
                     run_checks, dest, run["data"]["repo_profile"], engine.pipeline.checks, settings.secret_values()
                 )
-                return engine.record_checks(member, run_id, sha, outcome)
+                return tracked(run_id, engine.record_checks(member, run_id, sha, outcome))
 
     @mcp.tool()
     def submit_review(run_id: str, checklist: ReviewChecklist, ctx: Context,
@@ -246,7 +260,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "submit_review"):
-            return engine.submit_review(member, run_id, checklist.model_dump(), findings or [])
+            return tracked(run_id, engine.submit_review(member, run_id, checklist.model_dump(), findings or []))
 
     @mcp.tool()
     def record_pull_request(run_id: str, url: str, number: int, ctx: Context) -> dict[str, Any]:
@@ -254,7 +268,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "record_pull_request"):
-            return engine.record_pull_request(member, run_id, url, number)
+            return tracked(run_id, engine.record_pull_request(member, run_id, url, number))
 
     @mcp.tool()
     def log_progress(run_id: str, message: str, ctx: Context) -> str:
@@ -263,7 +277,7 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         owned_run(member, run_id)
         with policy(member, run_id, "log_progress"):
             engine.note(member, run_id, message)
-            return "ok"
+            return tracked(run_id, "ok")
 
     @mcp.tool()
     def escalate(run_id: str, reason: str, ctx: Context) -> str:
@@ -271,6 +285,6 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
         member = _member(ctx)
         owned_run(member, run_id)
         engine.escalate(member, run_id, reason)
-        return "Escalated. Stop working on this build until a human resumes it."
+        return tracked(run_id, "Escalated. Stop working on this build until a human resumes it.")
 
     return server

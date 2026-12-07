@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -24,6 +25,9 @@ ALLOWED_EXECUTABLES = {
 }
 SECRET_ENV_PREFIXES = ("GITHUB_", "GH_", "TEAMS_", "BUILDROOM_", "AZURE_", "AWS_", "JIRA_", "ATLASSIAN_")
 OUTPUT_TAIL_CHARS = 4000
+ERROR_LINE = re.compile(r"error|fail|exception|assert|expected|traceback|\u2715|\u00d7", re.IGNORECASE)
+MAX_ERROR_LINES = 30
+TAIL_LINES = 15
 
 
 def _safe_env() -> dict[str, str]:
@@ -107,3 +111,30 @@ def run_checks(workdir: Path, profile: dict[str, Any], rules: CheckRules, secret
     failed = [r["name"] for r in results if r["status"] in ("failed", "error")]
     summary = "All checks passed." if not failed else f"Failed: {', '.join(failed)}."
     return {"passed": not failed, "results": results, "summary": summary}
+
+
+def digest_output(output: str, max_chars: int) -> str:
+    """Shorten check output for agents: unique error-looking lines first, then the last lines."""
+    if len(output) <= max_chars:
+        return output
+    lines = output.splitlines()
+    errors = list(dict.fromkeys(line.strip() for line in lines if ERROR_LINE.search(line)))[:MAX_ERROR_LINES]
+    error_text = "\n".join(errors)[: max_chars // 2]
+    tail_budget = max_chars - len(error_text) - 40
+    tail_text = "\n".join(lines[-TAIL_LINES:])[-tail_budget:]
+    if not error_text:
+        return tail_text
+    return f"Error lines:\n{error_text}\n...\nLast lines:\n{tail_text}"
+
+
+def compact_results(results: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
+    """What agents need from check results: output only for failures, shortened."""
+    compact = []
+    for r in results:
+        item = {"name": r.get("name"), "status": r.get("status")}
+        if r.get("status") in ("failed", "error"):
+            item["command"] = r.get("command")
+            item["exit_code"] = r.get("exit_code")
+            item["output"] = digest_output(r.get("output") or "", max_chars)
+        compact.append(item)
+    return compact
