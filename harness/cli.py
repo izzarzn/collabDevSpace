@@ -4,14 +4,17 @@
     buildroom list-members
     buildroom remove-member asha
     buildroom serve --port 8080
+    buildroom check-agents
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
-from .config import load_settings
+from .agent_policy import check_agents
+from .config import ROOT_DIR, load_settings
 from .pipeline import load_pipeline
 from .policy import hash_token, new_token
 from .store import Store
@@ -29,9 +32,18 @@ def main(argv: list[str] | None = None) -> int:
     serve = sub.add_parser("serve")
     serve.add_argument("--host", default="0.0.0.0")
     serve.add_argument("--port", type=int, default=8080)
+    check = sub.add_parser("check-agents", help="Check agent files against the tool policy in pipeline.yaml")
+    check.add_argument("--agents-dir", default=str(ROOT_DIR / ".github" / "agents"))
+    check.add_argument("--mcp-json", default=str(ROOT_DIR / ".vscode" / "mcp.json"))
     args = parser.parse_args(argv)
 
     settings = load_settings()
+    if args.command == "check-agents":
+        problems = check_agents(load_pipeline(settings.pipeline_file), Path(args.agents_dir), Path(args.mcp_json))
+        for problem in problems:
+            print(problem, file=sys.stderr)
+        print("Agent files follow the tool policy." if not problems else f"{len(problems)} problem(s).")
+        return 1 if problems else 0
     if args.command == "serve":
         import uvicorn
 

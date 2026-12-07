@@ -140,7 +140,8 @@ def detect_profile(path: Path) -> dict[str, Any]:
     top_dirs = sorted(p.name for p in path.iterdir() if p.is_dir() and not p.name.startswith(".") and p.name != "node_modules")
     conventions = [
         f for f in (".editorconfig", ".eslintrc", ".eslintrc.json", "eslint.config.js", ".prettierrc", "ruff.toml",
-                    "Directory.Build.props", ".github/copilot-instructions.md", "CONTRIBUTING.md")
+                    "Directory.Build.props", "AGENTS.md", ".github/copilot-instructions.md", "CONTRIBUTING.md",
+                    ".specify/memory/constitution.md")
         if (path / f).exists()
     ]
     workflows = sorted(p.name for p in (path / ".github" / "workflows").glob("*.y*ml")) if (path / ".github" / "workflows").is_dir() else []
@@ -153,4 +154,28 @@ def detect_profile(path: Path) -> dict[str, Any]:
         "top_level_dirs": top_dirs[:40],
         "convention_files": conventions,
         "ci_workflows": workflows,
+        "spec_kit": detect_spec_kit(path),
+    }
+
+
+# Unfilled Spec Kit template placeholders look like [PROJECT_NAME] or [PRINCIPLE_1_NAME].
+_PLACEHOLDER = re.compile(r"\[[A-Z][A-Z0-9_]{2,}\]")
+
+
+def detect_spec_kit(path: Path) -> dict[str, Any]:
+    """Is the repo set up for Spec-Driven Development with GitHub Spec Kit (`specify init`)?"""
+    constitution = path / ".specify" / "memory" / "constitution.md"
+    try:
+        text = constitution.read_text(encoding="utf-8") if constitution.is_file() else ""
+    except OSError:
+        text = ""
+    commands = set()
+    for folder, suffix in ((".github/agents", ".agent.md"), (".github/prompts", ".prompt.md")):
+        for f in (path / folder).glob(f"speckit.*{suffix}"):
+            commands.add(f.name[len("speckit."):-len(suffix)])
+    return {
+        "initialized": (path / ".specify").is_dir(),
+        "constitution": bool(text.strip()) and not _PLACEHOLDER.search(text),
+        "commands": sorted(commands),
+        "agents_md": (path / "AGENTS.md").is_file(),
     }

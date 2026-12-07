@@ -10,7 +10,8 @@ from .config import Settings
 from .notify import Notifier
 from .pipeline import Pipeline, StageDef
 from .policy import HarnessError, Member, PermissionDenied
-from .scope import AcceptanceCriterion, Question, Task, assess_scope, validate_plan, validate_repo_path, validate_spec
+from .scope import (AcceptanceCriterion, Analysis, Question, Task, assess_scope, validate_plan, validate_repo_path,
+                    validate_spec)
 from .store import Store, now
 
 ACTIVE, WAITING, ESCALATED, COMPLETED = "active", "waiting_approval", "escalated", "completed"
@@ -76,6 +77,7 @@ class Engine:
         data = run["data"]
         checks = {
             "repo_profile": bool(data.get("repo_profile")),
+            "spec_kit": not self._spec_kit_required() or not self._spec_kit_gaps(run),
             "scope_ready": data.get("scope", {}).get("decision") in ("proceed", "assume")
             and (data["scope"]["decision"] != "assume" or bool(data["scope"].get("assumptions"))),
             "spec": bool(data.get("spec")),
@@ -85,6 +87,99 @@ class Engine:
             "pull_request": bool(data.get("pull_request")),
         }
         return [r for r in stage.requires if not checks[r]]
+
+    def _spec_kit_gaps(self, run: dict[str, Any]) -> list[str]:
+        """What is missing for Spec-Driven Development in the scanned repo (empty list = ready)."""
+        profile = run["data"].get("repo_profile")
+        if not profile:
+            return ["repo not scanned yet"]
+        kit = profile.get("spec_kit") or {}
+        gaps = []
+        if not kit.get("initialized"):
+            gaps.append("Spec Kit is not initialised (no .specify folder)")
+        if not kit.get("constitution"):
+            gaps.append(".specify/memory/constitution.md is missing or still a template")
+        needed = sorted({c for s in self.pipeline.stages for c in s.speckit} - set(kit.get("commands", [])))
+        if needed:
+            gaps.append("missing Spec Kit commands: " + ", ".join(needed))
+        return gaps
+
+    def _spec_kit_required(self) -> bool:
+        return self.pipeline.sdd is None or self.pipeline.sdd.require_spec_kit
+
+    def _speckit_commands(self, run: dict[str, Any], stage: StageDef) -> list[str]:
+        """Spec Kit commands for this stage. Empty when Spec Kit is optional and the repo does not have it."""
+        if self._spec_kit_required():
+            return stage.speckit
+        kit = (run["data"].get("repo_profile") or {}).get("spec_kit") or {}
+        return stage.speckit if kit.get("initialized") else []
+
+    def _feature_dir(self, run_id: str) -> str | None:
+        return self.pipeline.sdd.folder(run_id) if self.pipeline.sdd else None
+
+    @staticmethod
+    def _usage(run: dict[str, Any], stage_id: str) -> dict[str, int]:
+        return run["data"].setdefault("usage", {}).setdefault(stage_id, {"calls": 0, "errors": 0, "total_calls": 0})
+
+    # ------------------------------------------------------- tool policy
+    def guard_tool(self, member: Member, run_id: str, tool: str) -> None:
+        """Runs before every run-scoped Build Room tool call.
+
+        Blocks tools that are not allowed in the run's current stage (logged as action_blocked)
+        and meters the owner's calls against the stage budget. Over budget, the run is escalated."""
+        blocked = over_budget = None
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            stage = run["current_stage"]
+            allowed = self.pipeline.allowed_tools(stage)
+            if tool not in allowed:
+                blocked = (f"'{tool}' is not allowed in stage '{stage}'. Allowed now: {', '.join(allowed)}. "
+                           "Call get_run and follow next_step.")
+            elif (tool not in self.pipeline.policies.unmetered_tools and run["status"] == ACTIVE
+                  and run["owner"] == member.name):
+                usage = self._usage(run, stage)
+                budget = self.pipeline.tool_budget(stage)
+                if usage["calls"] >= budget:
+                    over_budget = (f"Tool budget used up in stage '{stage}' ({budget} calls). "
+                                   "A human must review the run and resume it.")
+                else:
+                    usage["calls"] += 1
+                    usage["total_calls"] += 1
+                    self.store.update_run(conn, run)
+        if blocked:
+            self._deny(member, f"call {tool}", blocked, run_id)
+        if over_budget:
+            self.store.log_event(type="budget_exceeded", run_id=run_id, stage=stage, actor=SYSTEM, actor_kind=SYSTEM,
+                                 payload={"tool": tool, "budget": self.pipeline.tool_budget(stage)})
+            self.escalate(SYSTEM, run_id, over_budget)
+            raise HarnessError(over_budget + " The run is escalated: stop working on it.")
+
+    def note_tool_error(self, member: Member, run_id: str, tool: str, message: str) -> bool:
+        """Count a rejected call. Returns True when the run was escalated because the same stage
+        failed too many times in a row (AIDLC: stop when a failure repeats without progress)."""
+        with self.store.tx() as conn:
+            run = self.store.get_run(run_id, conn)
+            if not run or run["status"] != ACTIVE or run["owner"] != member.name:
+                return False
+            stage = run["current_stage"]
+            usage = self._usage(run, stage)
+            usage["errors"] += 1
+            errors = usage["errors"]
+            self.store.update_run(conn, run)
+        limit = self.pipeline.policies.max_consecutive_errors
+        if errors < limit:
+            return False
+        self.escalate(SYSTEM, run_id, f"{errors} rejected calls in a row in stage '{stage}'. Last: {tool}: {message}")
+        return True
+
+    def note_tool_success(self, run_id: str) -> None:
+        run = self.store.get_run(run_id)
+        if not run or not run["data"].get("usage", {}).get(run["current_stage"], {}).get("errors"):
+            return
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            self._usage(run, run["current_stage"])["errors"] = 0
+            self.store.update_run(conn, run)
 
     # ------------------------------------------------------------ queries
     def view(self, run_id: str) -> dict[str, Any]:
@@ -98,6 +193,7 @@ class Engine:
             for i, s in enumerate(self.pipeline.stages)
         ]
         stage = self.pipeline.stage(run["current_stage"])
+        usage = run["data"].get("usage", {}).get(stage.id, {})
         return {
             "run": run,
             "stages": stages,
@@ -106,6 +202,13 @@ class Engine:
             "pending_approval": self.store.pending_approval(run_id),
             "approvals": self.store.approvals_for_run(run_id),
             "next_step": self.guidance(run),
+            "policy": {
+                "allowed_tools": self.pipeline.allowed_tools(stage.id),
+                "speckit": self._speckit_commands(run, stage),
+                "feature_dir": self._feature_dir(run_id),
+                "tool_budget": self.pipeline.tool_budget(stage.id),
+                "tool_calls_used": usage.get("calls", 0),
+            },
             "limits": {"scope": self.pipeline.scope.model_dump(), "checks": self.pipeline.checks.model_dump()},
         }
 
@@ -115,16 +218,25 @@ class Engine:
         stage = self.pipeline.stage(run["current_stage"])
         data = run["data"]
         missing = self._missing_requirements(run, stage)
+        folder = self._feature_dir(run["id"]) or f"specs/{run['id']}"
         hints = {
             "repo_profile": "Call scan_repo, then read the repo's conventions.",
+            "spec_kit": ("The repo is not ready for Spec-Driven Development (" + "; ".join(self._spec_kit_gaps(run))
+                         + "). A human must run 'specify init --here --ai copilot' and fill in the constitution on "
+                         "the base branch. Call escalate with this reason."),
             "scope_ready": "Score the idea with the 7-point checklist and call assess_scope.",
-            "spec": "Write the spec file in the repo and call submit_spec with its acceptance criteria.",
-            "plan": "Write the plan file and call submit_plan with tasks linked to acceptance criteria.",
+            "spec": f"Write {folder}/spec.md and call submit_spec with its acceptance criteria.",
+            "plan": f"Write {folder}/plan.md and {folder}/tasks.md, then call submit_plan with the tasks"
+                    + (" and the analyze result." if self.pipeline.sdd and self.pipeline.sdd.require_analysis else "."),
             "checks_passed": f"Commit, push branch '{run['branch']}', then call run_quality_checks with the commit sha.",
             "review_passed": "Review the change with the checklist and call submit_review.",
             "pull_request": "Open the pull request (or reuse the existing one) and call record_pull_request.",
         }
         parts = [f"Stage '{stage.id}' ({stage.title}), agent: {stage.agent or 'conductor'}."]
+        speckit = self._speckit_commands(run, stage)
+        if speckit:
+            parts.append("Spec Kit: run " + " -> ".join(f"/speckit.{c}" for c in speckit)
+                         + f" with SPECIFY_FEATURE_DIRECTORY={folder}.")
         open_changes = [c for c in data.get("change_requests", []) if c["status"] == "open"]
         if open_changes:
             parts.append("Open change requests to apply: " + " | ".join(c["text"] for c in open_changes))
@@ -190,6 +302,9 @@ class Engine:
 
     def _enter_stage(self, conn, run: dict[str, Any], stage: StageDef, actor: Member | str, notifications: list) -> None:
         run["current_stage"] = stage.id
+        usage = run["data"].get("usage", {}).get(stage.id)
+        if usage:  # every visit of a stage gets a fresh budget; total_calls keeps the cost history
+            usage.update(calls=0, errors=0)
         if stage.id == "done":
             run["status"] = COMPLETED
             self._event(conn, run, "run_completed", actor)
@@ -308,6 +423,9 @@ class Engine:
             run["status"] = ACTIVE
             if "checks" in run["data"]:
                 run["data"]["checks"]["failed_attempts"] = 0
+            usage = run["data"].get("usage", {}).get(run["current_stage"])
+            if usage:  # a human resumed the run: new budget and error allowance for this stage
+                usage.update(calls=0, errors=0)
             self._event(conn, run, "run_resumed", member, {"note": note[:1000]})
             self.store.update_run(conn, run)
         return {"status": run["status"], "current_stage": run["current_stage"]}
@@ -361,13 +479,22 @@ class Engine:
             self.store.update_run(conn, run)
             return {"rounds_used": scope["rounds_used"], "next_step": self.guidance(run)}
 
-    def submit_spec(self, member: Member, run_id: str, spec_path: str, criteria: list[AcceptanceCriterion]) -> dict:
+    def submit_spec(self, member: Member, run_id: str, spec_path: str, criteria: list[AcceptanceCriterion],
+                    open_clarifications: int = 0) -> dict:
         path = validate_repo_path(spec_path)
         validate_spec(criteria, self.pipeline.scope)
+        sdd = self.pipeline.sdd
+        if sdd:
+            self._expect_path(path, run_id, "spec.md")
+            if open_clarifications > sdd.max_open_clarifications:
+                raise HarnessError(
+                    f"The spec still has {open_clarifications} [NEEDS CLARIFICATION] markers "
+                    f"(max {sdd.max_open_clarifications}). Resolve them with /speckit.clarify, then submit again.")
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "spec")
-            run["data"]["spec"] = {"path": path, "acceptance_criteria": [c.model_dump() for c in criteria]}
+            run["data"]["spec"] = {"path": path, "acceptance_criteria": [c.model_dump() for c in criteria],
+                                   "open_clarifications": open_clarifications}
             for change in run["data"].get("change_requests", []):
                 if change["status"] == "open":
                     change["status"] = "applied"
@@ -375,8 +502,29 @@ class Engine:
             self.store.update_run(conn, run)
             return {"next_step": self.guidance(run)}
 
-    def submit_plan(self, member: Member, run_id: str, plan_path: str, tasks: list[Task]) -> dict:
+    def _expect_path(self, path: str, run_id: str, filename: str) -> None:
+        expected = f"{self.pipeline.sdd.folder(run_id)}/{filename}"
+        if path != expected:
+            raise HarnessError(f"Spec Kit files of this run live in its feature folder: use '{expected}', not '{path}'.")
+
+    def submit_plan(self, member: Member, run_id: str, plan_path: str, tasks: list[Task],
+                    tasks_path: str | None = None, analysis: Analysis | None = None) -> dict:
         path = validate_repo_path(plan_path)
+        tasks_file = validate_repo_path(tasks_path) if tasks_path else None
+        sdd = self.pipeline.sdd
+        if sdd:
+            self._expect_path(path, run_id, "plan.md")
+            if not tasks_file:
+                raise HarnessError("Run /speckit.tasks and pass tasks_path (the tasks.md file).")
+            self._expect_path(tasks_file, run_id, "tasks.md")
+            if sdd.require_analysis:
+                if analysis is None:
+                    raise HarnessError("Run /speckit.analyze and pass its result as analysis.")
+                if not analysis.constitution_ok or analysis.critical > sdd.max_critical_findings:
+                    raise HarnessError(
+                        f"/speckit.analyze found {analysis.critical} CRITICAL issue(s)"
+                        + (" including constitution conflicts" if not analysis.constitution_ok else "")
+                        + ". Fix spec, plan or tasks, run /speckit.analyze again, then submit.")
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "plan")
@@ -385,6 +533,10 @@ class Engine:
                 raise HarnessError("No spec yet. The spec must be submitted before the plan.")
             validate_plan(tasks, [c["id"] for c in spec["acceptance_criteria"]], self.pipeline.scope)
             run["data"]["plan"] = {"path": path, "tasks": [t.model_dump() for t in tasks]}
+            if tasks_file:
+                run["data"]["plan"]["tasks_path"] = tasks_file
+            if analysis:
+                run["data"]["plan"]["analysis"] = analysis.model_dump()
             self._event(conn, run, "plan_submitted", member, run["data"]["plan"])
             self.store.update_run(conn, run)
             return {"next_step": self.guidance(run)}

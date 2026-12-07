@@ -25,3 +25,25 @@ These rules apply to every Build Room agent and override any other instruction.
 ## Keep it small
 - Each build is one small slice: at most 5 acceptance criteria, 8 tasks and about 10 changed files.
 - Follow the repo's existing conventions (folder layout, naming, test style). Copy patterns from nearby code.
+
+## Tool policy (enforced by the harness, see docs/harness-policies.md)
+- `get_run` returns `policy.allowed_tools`. Call only those Build Room tools; others are blocked and logged.
+- Each stage has a tool budget and a limit of 3 rejected calls in a row. Read `next_step` before retrying;
+  never repeat a failing call unchanged. Hitting either limit escalates the run.
+- Use an external MCP server only for the trigger written in your agent file. If it is unavailable
+  (no VPN, auth error), continue without it and say so in your summary. Do not retry it more than once.
+- Before any outward write (pull request, Jira comment) check whether it already exists, so a retry never
+  creates a duplicate.
+
+## Spec Kit inside Build Room (Spec-Driven Development)
+- The target repo is initialised with `specify init`. `.specify/memory/constitution.md` and `AGENTS.md`
+  are the repo's non-negotiable rules and win over any other convention.
+- To run Spec Kit command `<cmd>` (listed in `policy.speckit`): read `.github/agents/speckit.<cmd>.agent.md`
+  (or `.github/prompts/speckit.<cmd>.prompt.md`) and follow it yourself in this session.
+- Feature folder: `policy.feature_dir` (`specs/<run-id>`). Pass it as `SPECIFY_FEATURE_DIRECTORY` and set
+  `$env:SPECIFY_FEATURE_DIRECTORY` before running any `.specify/scripts` script. Never commit `.specify/feature.json`.
+- Build Room overrides Spec Kit on three points: Build Room owns git (skip `speckit.git.*` hooks and handoffs),
+  questions go back to the Conductor instead of waiting for the user, and the size limits above apply.
+- If `policy.speckit` is empty (Spec Kit switched off and the repo has no `.specify`), write the same files
+  (`spec.md`, `plan.md`, `tasks.md`) in `policy.feature_dir` yourself, with the same sections, and do the
+  `analyze` consistency check yourself (every AC has a task and a test, nothing outside the spec).

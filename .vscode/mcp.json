@@ -1,14 +1,25 @@
 {
-  // Build Room MCP servers for VS Code. Change the URL to your team's Build Room server.
+  // Build Room MCP servers for VS Code (workspace scope, "Option B" in the Dayforce MCP Integration Guide).
+  // Only Dayforce-approved MCP servers are listed. Which agent may use which server is defined in
+  // pipeline.yaml -> agents, and checked by `buildroom check-agents`. See docs/harness-policies.md.
+  // Secrets are never stored here: tokens are prompted once and kept in VS Code's secret storage.
   "inputs": [
     {
       "type": "promptString",
       "id": "buildroom-agent-token",
       "description": "Build Room VS Code agent token (from 'buildroom add-member')",
       "password": true
+    },
+    {
+      "type": "promptString",
+      "id": "sonarqube-token",
+      "description": "SonarQube USER token (sonarqube.dayforce.com > My Account > Security)",
+      "password": true
     }
   ],
   "servers": {
+    // --- Required -------------------------------------------------------------------------
+    // Build Room harness. Change the URL to your team's Build Room server.
     "buildroom": {
       "type": "http",
       "url": "http://localhost:8080/mcp",
@@ -16,9 +27,64 @@
         "Authorization": "Bearer ${input:buildroom-agent-token}"
       }
     },
+    // GitHub (OAuth). Only the toolsets the Releaser needs are enabled, to stay far below the
+    // 120-tool limit of agent mode and to keep agent context small.
     "github": {
       "type": "http",
-      "url": "https://api.githubcopilot.com/mcp/"
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "X-MCP-Toolsets": "context,repos,pull_requests,actions"
+      }
+    },
+    // Atlassian (OAuth, choose dayforce.atlassian.net). Jira stories and Confluence pages.
+    "atlassian-mcp-server": {
+      "type": "http",
+      "url": "https://mcp.atlassian.com/v2/mcp"
+    },
+
+    // --- Optional: start only when the target repo needs them (all are on the approved list) ----
+    // AiDA Search Index + Knowledge Graph (OAuth, Dayforce VPN). Dayforce Core code and Confluence context.
+    "aida-search": {
+      "type": "http",
+      "url": "https://aida-mcp.np.dayforcehcm.com/search"
+    },
+    "aida-graph": {
+      "type": "http",
+      "url": "https://aida-mcp.np.dayforcehcm.com/graph"
+    },
+    // SonarQube (Docker must be running). Quality gate and issues for the Fixer and Reviewer.
+    "sonarqube": {
+      "type": "stdio",
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "--init", "--pull=always", "-e", "SONARQUBE_TOKEN", "-e", "SONARQUBE_URL", "mcp/sonarqube"],
+      "env": {
+        "SONARQUBE_URL": "https://sonarqube.dayforce.com",
+        "SONARQUBE_TOKEN": "${input:sonarqube-token}"
+      }
+    },
+    // Playwright: observe UI acceptance criteria end to end (Reviewer). Isolated browser profile.
+    "playwright": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@playwright/mcp@latest", "--isolated"]
+    },
+    // Chrome DevTools: debug console/network failures of UI checks (Fixer). Isolated browser profile.
+    "chrome-devtools": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "chrome-devtools-mcp@latest", "--isolated"]
+    },
+    // Figma (OAuth): design context when the idea links a Figma frame.
+    "figma": {
+      "type": "http",
+      "url": "https://mcp.figma.com/mcp"
+    },
+    // Everest design system (Dayforce React). Needs the @ceridianhcm scope in your user .npmrc
+    // (Option A of the Everest MCP guide) and the Dayforce VPN.
+    "everest": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@ceridianhcm/everest-mcp"]
     }
   }
 }

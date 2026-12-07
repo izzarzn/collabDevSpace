@@ -1,6 +1,13 @@
 # Build Room pipeline: the stages every feature build goes through.
 # The harness enforces this file. Agents cannot skip a stage, skip a gate,
 # or leave a stage before its "requires" items are satisfied.
+#
+# Per stage (optional keys):
+#   tools:       Build Room MCP tools allowed in this stage, on top of policies.always_allowed_tools.
+#                Any other tool call is blocked and logged as action_blocked.
+#   tool_budget: max metered Build Room tool calls per visit of this stage (cost control).
+#   speckit:     Spec Kit commands the stage agent runs, in order (Spec-Driven Development).
+# See docs/harness-policies.md.
 name: idea-to-pull-request
 
 stages:
@@ -11,17 +18,25 @@ stages:
   - id: repo_scan
     title: Learn the repo
     agent: repo-scout
-    requires: [repo_profile]
+    # spec_kit: Spec Kit set up in the repo. Switch it on/off with sdd.require_spec_kit below.
+    requires: [repo_profile, spec_kit]
+    tools: [scan_repo, save_conventions]
+    tool_budget: 15
 
   - id: scope
     title: Scope check
     agent: scoper
     requires: [scope_ready]
+    tools: [assess_scope, record_clarifications]
+    tool_budget: 20
 
   - id: spec
     title: Write spec
     agent: scoper
     requires: [spec]
+    speckit: [specify, clarify]
+    tools: [submit_spec]
+    tool_budget: 15
 
   # Spec approval gate. Delete this block to use 2 gates (then set gate_plan on_reject to spec).
   - id: gate_spec
@@ -34,6 +49,9 @@ stages:
     title: Plan and tasks
     agent: planner
     requires: [plan]
+    speckit: [plan, tasks, analyze]
+    tools: [submit_plan]
+    tool_budget: 15
 
   - id: gate_plan
     title: Plan approval
@@ -44,21 +62,29 @@ stages:
   - id: build
     title: Build (tests first)
     agent: builder
+    speckit: [implement]
+    tool_budget: 30
 
   - id: quality
     title: Quality checks
     agent: fixer
     requires: [checks_passed]
+    tools: [run_quality_checks]
+    tool_budget: 20
 
   - id: review
     title: AI review
     agent: reviewer
     requires: [review_passed]
+    tools: [submit_review]
+    tool_budget: 10
 
   - id: pull_request
     title: Pull request
     agent: releaser
     requires: [pull_request]
+    tools: [record_pull_request]
+    tool_budget: 10
 
   - id: gate_release
     title: Release approval
@@ -88,6 +114,65 @@ checks:
   required: [build, test]
   # Checks that run when a command/tool is available, and are skipped otherwise.
   optional: [lint, secrets]
+
+# Spec-Driven Development with GitHub Spec Kit (AIDLC: specify -> clarify -> plan -> tasks -> analyze -> implement).
+sdd:
+  # ON/OFF switch for `specify init`.
+  #   true:  the target repo must be initialised with Spec Kit and have a filled-in constitution,
+  #          otherwise the run cannot leave repo_scan (requirement spec_kit).
+  #   false: no Spec Kit needed. Repos that have it still use the Spec Kit commands; repos without it get
+  #          the same files (spec.md, plan.md, tasks.md) written by the agents directly.
+  require_spec_kit: true
+  # Spec Kit feature folder for a run. Passed to Spec Kit as SPECIFY_FEATURE_DIRECTORY.
+  # spec.md, plan.md and tasks.md must be registered from this folder.
+  feature_dir: specs/{run_id}
+  # [NEEDS CLARIFICATION] markers allowed in a submitted spec.
+  max_open_clarifications: 0
+  # submit_plan must include the /speckit.analyze result.
+  require_analysis: true
+  # CRITICAL findings allowed by /speckit.analyze (constitution conflicts are always CRITICAL).
+  max_critical_findings: 0
+
+# Harness-wide tool policies (enforced on every Build Room MCP call).
+policies:
+  # Run-independent or always-safe tools. Everything else must be listed in the stage's `tools`.
+  always_allowed_tools: [start_run, get_run, list_runs, advance_stage, log_progress, escalate, wait_for_approval]
+  # Tools that never count towards a budget (stopping and waiting must always work).
+  unmetered_tools: [escalate, wait_for_approval]
+  # Stage budget when a stage sets no tool_budget.
+  default_tool_budget: 25
+  # Rejected calls in a row in one stage before the run is escalated to a human
+  # (AIDLC: stop when a failure repeats without progress).
+  max_consecutive_errors: 3
+
+# Least-privilege tool sets per agent. `buildroom check-agents` fails when an agent file
+# (.github/agents/<name>.agent.md) asks for a built-in tool or MCP server not listed here.
+# MCP server names must match .vscode/mcp.json. When to call each MCP: docs/harness-policies.md.
+agents:
+  conductor:
+    tools: [agent, runCommands, search, todos]
+    mcp: [buildroom, atlassian-mcp-server]
+  repo-scout:
+    tools: [search, runCommands]
+    mcp: [buildroom, aida-search, aida-graph]
+  scoper:
+    tools: [search, edit, runCommands]
+    mcp: [buildroom, atlassian-mcp-server, figma]
+  planner:
+    tools: [search, edit, runCommands]
+    mcp: [buildroom, aida-graph, everest]
+  builder:
+    tools: [search, edit, runCommands, todos]
+    mcp: [buildroom, everest, figma]
+  fixer:
+    tools: [search, edit, runCommands]
+    mcp: [buildroom, sonarqube, chrome-devtools]
+  reviewer:
+    tools: [search, runCommands]
+    mcp: [buildroom, sonarqube, playwright]
+  releaser:
+    tools: [runCommands, search]
+    mcp: [buildroom, github, atlassian-mcp-server]
 
 roles:
   viewer: [view, comment]

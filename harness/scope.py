@@ -121,6 +121,14 @@ class Task(BaseModel):
     ac_ids: list[str] = Field(min_length=1)
 
 
+class Analysis(BaseModel):
+    """Result of /speckit.analyze: the read-only consistency check of spec, plan, tasks and constitution."""
+    critical: int = Field(ge=0, description="Number of CRITICAL findings (constitution conflicts are CRITICAL)")
+    high: int = Field(0, ge=0, description="Number of HIGH findings")
+    constitution_ok: bool = Field(description="The plan and tasks do not conflict with the constitution")
+    summary: str = Field("", max_length=2000, description="One-paragraph summary of the findings")
+
+
 def validate_spec(criteria: list[AcceptanceCriterion], rules: ScopeRules) -> None:
     if not criteria:
         raise HarnessError("The spec needs at least one acceptance criterion.")
