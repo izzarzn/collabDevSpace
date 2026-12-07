@@ -7,6 +7,7 @@ so the dashboard/Channel can rebuild everything from the event log.
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from collections.abc import Callable, Iterator
@@ -14,6 +15,8 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+log = logging.getLogger("buildroom.store")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
@@ -64,7 +67,7 @@ CREATE INDEX IF NOT EXISTS idx_approvals_run ON approvals(run_id, status);
 
 
 def now() -> str:
-    return datetime.now(UTC).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
 class Store:
@@ -79,22 +82,36 @@ class Store:
         self._lock = threading.RLock()
         # Optional function applied to every event payload (JSON text) before it is stored.
         self.masker: Callable[[str], str] | None = None
+        self._commit_hooks: list[Callable[[list[dict[str, Any]]], None]] = []
+        self._pending: list[dict[str, Any]] = []
 
     def close(self) -> None:
         self._conn.close()
+
+    def add_commit_hook(self, hook: Callable[[list[dict[str, Any]]], None]) -> None:
+        """Called (in commit order, under the write lock) with the events of every committed transaction."""
+        self._commit_hooks.append(hook)
 
     @contextmanager
     def tx(self) -> Iterator[sqlite3.Connection]:
         """Serialized write transaction."""
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
+            self._pending = []
             try:
                 yield self._conn
             except BaseException:
                 self._conn.execute("ROLLBACK")
+                self._pending = []
                 raise
             else:
                 self._conn.execute("COMMIT")
+                committed, self._pending = self._pending, []
+                for hook in self._commit_hooks if committed else []:
+                    try:
+                        hook(committed)
+                    except Exception:  # the mirror is repaired later by sync_from_sqlite
+                        log.exception("Commit hook failed")
 
     def _query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
         with self._lock:
@@ -128,7 +145,9 @@ class Store:
             (run_id, type, stage, actor, actor_kind, payload_text, now(), idempotency_key),
         )
         row = conn.execute("SELECT * FROM events WHERE id = ?", (cur.lastrowid,)).fetchone()
-        return _event(row), True
+        event = _event(row)
+        self._pending.append(event)
+        return event, True
 
     def log_event(self, **kwargs: Any) -> tuple[dict[str, Any], bool]:
         with self.tx() as conn:
@@ -145,6 +164,14 @@ class Store:
         else:
             rows = self._query("SELECT * FROM events WHERE id > ? ORDER BY id LIMIT ?", (after_id, limit))
         return [_event(r) for r in rows]
+
+    def run_events(self, run_id: str) -> list[dict[str, Any]]:
+        return [_event(r) for r in self._query("SELECT * FROM events WHERE run_id = ? ORDER BY id", (run_id,))]
+
+    def run_event_stats(self, run_id: str) -> tuple[int, int]:
+        """(event count, highest event id) of a run."""
+        row = self._query("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM events WHERE run_id = ?", (run_id,))[0]
+        return int(row[0]), int(row[1])
 
     # ------------------------------------------------------------------ runs
     def insert_run(self, conn: sqlite3.Connection, run: dict[str, Any]) -> None:

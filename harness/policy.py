@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import re
 import secrets
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .pipeline import Pipeline
@@ -77,3 +78,20 @@ def mask_secrets(text: str, known_secrets: list[str] | None = None) -> str:
     for pattern in _SECRET_PATTERNS:
         text = pattern.sub(lambda m: (m.group(1) if m.lastindex else "") + "***", text)
     return text
+
+
+def mask_lines(lines: Iterable[str], known_secrets: list[str] | None, *, max_line_chars: int,
+               max_total_chars: int) -> tuple[str, bool]:
+    """Mask line by line with hard caps, so huge or minified output cannot stall the regexes.
+    Returns (masked text, truncated)."""
+    out: list[str] = []
+    total = 0
+    for line in lines:
+        if len(line) > max_line_chars:
+            line = line[:max_line_chars] + " [line truncated]\n"
+        if total + len(line) > max_total_chars:
+            out.append(f"\n[truncated: output exceeded {max_total_chars} characters]\n")
+            return "".join(out), True
+        out.append(mask_secrets(line, known_secrets))
+        total += len(line)
+    return "".join(out), False

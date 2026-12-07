@@ -1,8 +1,12 @@
 // Build Room dashboard. All server text is rendered with textContent (no HTML injection).
 "use strict";
 
-const state = { token: sessionStorage.getItem("br_token"), me: null, runs: [], current: null, view: null };
+const state = {
+  token: sessionStorage.getItem("br_token"), me: null, runs: [], current: null, view: null,
+  manifest: null, manifestAbort: null, openSteps: null, preview: null,
+};
 const $ = (sel) => document.querySelector(sel);
+const authHeaders = () => ({ Authorization: `Bearer ${state.token}` });
 
 async function api(path, options = {}) {
   const res = await fetch(path, {
@@ -72,6 +76,12 @@ function openFromHash() {
 window.addEventListener("hashchange", openFromHash);
 
 async function openRun(id) {
+  if (state.current !== id) {
+    state.manifest = null;
+    state.openSteps = null;
+    state.preview = null;
+    watchManifest(id);
+  }
   state.current = id;
   state.view = await api(`/api/runs/${encodeURIComponent(id)}`);
   render();
@@ -114,8 +124,163 @@ function render() {
 
   const timeline = field(root, "events");
   for (const e of v.events.slice().reverse()) timeline.append(eventItem(e));
+  field(root, "preview-close").addEventListener("click", () => { state.preview = null; renderPreview(); });
 
   $("#detail").replaceChildren(root);
+  renderManifest();
+  renderPreview();
+}
+
+// ---------------------------------------------------------------- views
+const viewUrl = (name) => `/api/runs/${encodeURIComponent(state.current)}/views/${encodeURIComponent(name)}`;
+const artifactUrl = (ref) =>
+  `/api/runs/${encodeURIComponent(state.current)}/artifacts/${ref.split("/").map(encodeURIComponent).join("/")}`;
+
+// Live manifest: the server pushes views/ui_manifest.json whenever it is re-rendered.
+async function watchManifest(id) {
+  if (state.manifestAbort) state.manifestAbort.abort();
+  const controller = new AbortController();
+  state.manifestAbort = controller;
+  while (!controller.signal.aborted && state.token) {
+    try {
+      const res = await fetch(`/api/runs/${encodeURIComponent(id)}/stream`, { headers: authHeaders(), signal: controller.signal });
+      if (!res.ok) throw new Error(String(res.status));
+      await readSse(res, (type, data) => {
+        if (type !== "manifest" || state.current !== id) return;
+        state.manifest = JSON.parse(data);
+        renderManifest();
+      });
+    } catch (err) {
+      if (controller.signal.aborted) return;
+    }
+    await new Promise((r) => setTimeout(r, 3000));
+  }
+}
+
+function renderManifest() {
+  const box = document.querySelector('#detail [data-f="steps"]');
+  const m = state.manifest;
+  if (!box || !m) return;
+  if (state.openSteps === null) state.openSteps = new Set(m.current_step ? [m.current_step] : []);
+  box.replaceChildren(...m.steps.map(stepItem));
+  renderDocs(m);
+}
+
+function stepItem(s) {
+  const d = document.createElement("details");
+  d.className = `step ${s.status}`;
+  d.open = state.openSteps.has(s.name);
+  d.addEventListener("toggle", () => { if (d.open) state.openSteps.add(s.name); else state.openSteps.delete(s.name); });
+  const summary = document.createElement("summary");
+  const name = document.createElement("span");
+  name.className = "step-name";
+  name.textContent = s.name;
+  const badge = document.createElement("span");
+  badge.className = `badge step-${s.status}`;
+  badge.textContent = s.status;
+  const meta = document.createElement("span");
+  meta.className = "muted";
+  meta.textContent = [s.attempts > 1 ? `attempt ${s.attempts}` : "", s.summary].filter(Boolean).join(" · ");
+  summary.append(name, badge, meta);
+  d.append(summary);
+
+  if (s.triggered_by) {
+    const t = document.createElement("p");
+    t.className = "muted";
+    t.textContent = `Triggered by ${s.triggered_by}`;
+    d.append(t);
+  }
+  if (s.entries.length) {
+    const ul = document.createElement("ul");
+    ul.className = "entries";
+    for (const e of s.entries) {
+      const li = document.createElement("li");
+      li.className = e.status;
+      li.textContent = `${e.id} · ${e.status}${e.summary ? ` · ${e.summary}` : ""}${e.triggered_by ? ` · triggered by ${e.triggered_by}` : ""}`;
+      ul.append(li);
+    }
+    d.append(ul);
+  }
+  if (s.artifact_refs.length) {
+    const ul = document.createElement("ul");
+    ul.className = "docs";
+    for (const ref of s.artifact_refs) ul.append(docItem(ref, artifactUrl(ref)));
+    d.append(ul);
+  }
+  if (!s.entries.length && !s.triggered_by && !s.artifact_refs.length) {
+    const p = document.createElement("p");
+    p.className = "muted";
+    p.textContent = s.status === "todo" ? "Not started." : "No results yet.";
+    d.append(p);
+  }
+  return d;
+}
+
+function renderDocs(m) {
+  const ul = document.querySelector('#detail [data-f="docs"]');
+  if (!ul) return;
+  ul.replaceChildren(
+    docItem("stakeholder_summary.md", viewUrl("stakeholder_summary.md")),
+    docItem("dev_report.md", viewUrl("dev_report.md")),
+    ...m.artifacts.map((ref) => docItem(ref, artifactUrl(ref))),
+  );
+}
+
+function docItem(name, url) {
+  const li = document.createElement("li");
+  const label = document.createElement("code");
+  label.textContent = name;
+  const show = document.createElement("button");
+  show.className = "secondary small";
+  show.textContent = "Preview";
+  show.addEventListener("click", () => previewFile(name, url));
+  const get = document.createElement("button");
+  get.className = "secondary small";
+  get.textContent = "Download";
+  get.addEventListener("click", () => downloadFile(name, url));
+  li.append(label, show, get);
+  return li;
+}
+
+async function fetchFile(url) {
+  const res = await fetch(url, { headers: authHeaders() });
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error || `Request failed (${res.status})`);
+  }
+  return res;
+}
+
+async function previewFile(name, url) {
+  try {
+    state.preview = { name, text: await (await fetchFile(url)).text() };
+  } catch (err) {
+    state.preview = { name, text: err.message };
+  }
+  renderPreview();
+}
+
+async function downloadFile(name, url) {
+  try {
+    const blob = await (await fetchFile(`${url}?download=1`)).blob();
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name.split("/").pop();
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+function renderPreview() {
+  const box = document.querySelector('#detail [data-f="preview"]');
+  if (!box) return;
+  box.classList.toggle("hidden", !state.preview);
+  field(box, "preview-name").textContent = state.preview ? state.preview.name : "";
+  field(box, "preview-text").textContent = state.preview ? state.preview.text : "";
 }
 
 function renderApproval(root, v) {
@@ -128,11 +293,12 @@ function renderApproval(root, v) {
 
   const artifacts = field(root, "artifacts");
   const data = v.run.data;
-  if (data.spec) artifacts.append(list("Acceptance criteria", data.spec.acceptance_criteria.map((c) => `${c.id}: ${c.text}`)));
+  const cur = v.current || {};
+  if (cur.spec) artifacts.append(list("Acceptance criteria", cur.spec.acceptance_criteria.map((c) => `${c.id}: ${c.text}`)));
   if (data.scope?.assumptions?.length) artifacts.append(list("Assumptions", data.scope.assumptions));
-  if (data.plan) artifacts.append(list("Tasks", data.plan.tasks.map((t) => `${t.id}: ${t.title} [${t.ac_ids.join(", ")}]`)));
+  if (cur.plan) artifacts.append(list("Tasks", cur.plan.tasks.map((t) => `${t.id}: ${t.title} [${t.ac_ids.join(", ")}]`)));
   if (data.pull_request) artifacts.append(list("Pull request", [data.pull_request.url]));
-  if (data.checks) artifacts.append(list("Checks", [data.checks.summary]));
+  if (cur.checks) artifacts.append(list("Checks", [cur.checks.summary]));
 
   const gatePermission = v.run.current_stage === "gate_release" ? "approve_release" : "approve_gate";
   const isOwner = v.run.owner === state.me.name;
@@ -194,6 +360,9 @@ const DESCRIBE = {
   approval_rejected: (p) => `Rejected: ${p.gate} - ${p.comment}`,
   checks_passed: (p) => `Checks passed on ${p.sha.slice(0, 7)}`,
   checks_failed: (p) => `Checks failed on ${p.sha.slice(0, 7)}: ${p.summary} (attempt ${p.failed_attempts})`,
+  checks_completed: (p) => `Checks ${p.passed ? "passed" : "failed"} on ${p.sha.slice(0, 7)} (attempt ${p.attempt}): ${p.summary}`
+    + (p.tests && p.tests.passed != null ? ` - tests ${p.tests.passed} passed, ${p.tests.failed} failed` : ""),
+  entries_superseded: (p) => `Superseded ${p.entries.join(", ")} (${p.triggered_by})`,
   review_passed: () => "AI review passed",
   review_failed: (p) => `AI review found issues: ${p.findings.join("; ")}`,
   pull_request_recorded: (p) => `Pull request: ${p.url}`,
@@ -210,8 +379,9 @@ const DESCRIBE = {
 
 function eventItem(e) {
   const li = document.createElement("li");
-  if (e.type === "action_blocked" || e.type.endsWith("_failed") || e.type === "approval_rejected") li.className = "blocked";
-  else if (e.type.endsWith("_passed") || e.type === "approval_approved" || e.type === "run_completed") li.className = "ok";
+  const failedChecks = e.type === "checks_completed" && !e.payload.passed;
+  if (e.type === "action_blocked" || e.type.endsWith("_failed") || failedChecks || e.type === "approval_rejected") li.className = "blocked";
+  else if (e.type.endsWith("_passed") || e.type === "checks_completed" || e.type === "approval_approved" || e.type === "run_completed") li.className = "ok";
   else if (e.type === "approval_requested" || e.type === "run_escalated") li.className = "wait";
   const text = document.createElement("div");
   text.textContent = (DESCRIBE[e.type] || (() => e.type))(e.payload);
@@ -225,7 +395,35 @@ function eventItem(e) {
       .map((r) => `[${r.name}] ${r.status}\n${r.output || ""}`).join("\n\n");
     li.append(pre);
   }
+  if (failedChecks && e.payload.results) {
+    const pre = document.createElement("pre");
+    pre.textContent = e.payload.results.filter((r) => r.status !== "passed")
+      .map((r) => `[${r.name}] ${r.status}${r.exit_code != null ? ` (exit ${r.exit_code})` : ""}${r.log_ref ? ` - log: ${r.log_ref}` : ""}`)
+      .join("\n");
+    li.append(pre);
+  }
   return li;
+}
+
+// Reads a text/event-stream response, calling onEvent(type, data) per message.
+async function readSse(res, onEvent) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buffer += decoder.decode(value, { stream: true });
+    const parts = buffer.split("\n\n");
+    buffer = parts.pop();
+    for (const part of parts) {
+      const lines = part.split("\n");
+      const data = lines.filter((l) => l.startsWith("data: ")).map((l) => l.slice(6)).join("\n");
+      if (!data) continue;
+      const typeLine = lines.find((l) => l.startsWith("event: "));
+      onEvent(typeLine ? typeLine.slice(7) : "message", data);
+    }
+  }
 }
 
 // Live updates: read the server-sent event stream with fetch (so the token is sent in a header).
@@ -233,31 +431,19 @@ async function stream() {
   let after = 0;
   for (;;) {
     try {
-      const res = await fetch(`/api/stream?after=${after}`, { headers: { Authorization: `Bearer ${state.token}` } });
+      const res = await fetch(`/api/stream?after=${after}`, { headers: authHeaders() });
       if (!res.ok) throw new Error(String(res.status));
-      const reader = res.body.getReader();
-      const decoder = new TextDecoder();
-      let buffer = "";
       let refreshTimer = null;
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-        const parts = buffer.split("\n\n");
-        buffer = parts.pop();
-        for (const part of parts) {
-          const line = part.split("\n").find((l) => l.startsWith("data: "));
-          if (!line) continue;
-          const event = JSON.parse(line.slice(6));
-          after = event.id;
-          clearTimeout(refreshTimer);
-          refreshTimer = setTimeout(() => {
-            // Do not wipe a comment the user is typing; refresh the list only.
-            if (!state.current || document.activeElement?.tagName === "TEXTAREA") loadRuns();
-            else openRun(state.current);
-          }, 300);
-        }
-      }
+      await readSse(res, (_, data) => {
+        const event = JSON.parse(data);
+        after = event.id;
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => {
+          // Do not wipe a comment the user is typing; refresh the list only.
+          if (!state.current || document.activeElement?.tagName === "TEXTAREA") loadRuns();
+          else openRun(state.current);
+        }, 300);
+      });
     } catch (err) {
       if (!state.token) return;
     }

@@ -4,6 +4,7 @@ import pytest
 
 from harness.policy import HarnessError, PermissionDenied
 from harness.scope import AcceptanceCriterion, Analysis, Question, Task
+from harness.workflow import current
 
 CLEAR = {k: True for k in ("who", "what", "where", "data", "rules", "done", "size")}
 PASS = {"passed": True, "summary": "All checks passed.", "results": []}
@@ -69,6 +70,26 @@ def test_happy_path_reaches_done(engine, people):
     assert engine.store.get_run(run_id)["status"] == "completed"
 
 
+def test_completed_stages_record_their_duration_with_millisecond_timestamps(engine, people):
+    run_id = start(engine, people)
+    entered = engine.store.get_run(run_id)["data"]["stage_entered_at"]
+    engine.advance(people["asha_agent"], run_id, "intake")
+    events = engine.store.run_events(run_id)
+    completed = next(e for e in events if e["type"] == "stage_completed")
+    assert isinstance(completed["payload"]["duration_ms"], int) and completed["payload"]["duration_ms"] >= 0
+    assert len(completed["created_at"]) == len("2026-01-01T00:00:00.000+00:00")
+    assert engine.store.get_run(run_id)["data"]["stage_entered_at"] >= entered
+
+    run = engine.store.get_run(run_id)
+    run["data"].pop("stage_entered_at")  # a run created before durations were tracked
+    with engine.store.tx() as conn:
+        engine.store.update_run(conn, run)
+    engine.save_repo_profile(people["asha_agent"], run_id, {"stack": ["node"], "commands": {}}, "abc1234")
+    engine.advance(people["asha_agent"], run_id, "repo_scan")
+    last = [e for e in engine.store.run_events(run_id) if e["type"] == "stage_completed"][-1]
+    assert "duration_ms" not in last["payload"]
+
+
 def test_cannot_skip_requirements(engine, people):
     run_id = start(engine, people)
     engine.advance(people["asha_agent"], run_id, "intake")
@@ -125,8 +146,15 @@ def test_reject_sends_back_with_feedback(engine, people):
     engine.decide(people["priya"], approval["id"], "reject", "Only annual leave for now")
     run = engine.store.get_run(run_id)
     assert run["current_stage"] == engine.pipeline.stage("gate_plan").on_reject and run["status"] == "active"
-    assert "plan" not in run["data"]
+    assert current(run["data"], "plan") is None
+    rejected = run["data"]["plan"][-1]
+    assert rejected["status"] == "superseded" and rejected["superseded_by"].startswith("approval_rejected#")
     assert "Only annual leave" in engine.guidance(run)
+
+    engine.submit_plan(people["asha_agent"], run_id, "specs/leave/plan.md", [
+        Task(id="T1", title="Annual leave balance only", ac_ids=["AC-1", "AC-2"])])
+    plan = current(engine.store.get_run(run_id)["data"], "plan")
+    assert plan["id"] == "plan-v2" and plan["triggered_by"] == rejected["superseded_by"]
 
 
 def test_failed_checks_escalate_after_retry_limit_and_resume(engine, people):
@@ -148,7 +176,7 @@ def test_failed_checks_escalate_after_retry_limit_and_resume(engine, people):
         engine.resume(people["vik"], run_id)
     engine.resume(people["asha"], run_id)
     run = engine.store.get_run(run_id)
-    assert run["status"] == "active" and run["data"]["checks"]["failed_attempts"] == 0
+    assert run["status"] == "active" and run["data"]["checks_failed_attempts"] == 0
 
 
 def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
@@ -166,7 +194,8 @@ def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
     engine.request_change(people["priya"], run_id, "Also show pending requests")
     run = engine.store.get_run(run_id)
     assert run["current_stage"] == "spec"
-    assert "checks" not in run["data"] and "review" not in run["data"]
+    assert current(run["data"], "checks") is None and current(run["data"], "review") is None
+    assert all(e["status"] == "superseded" for kind in ("spec", "plan", "checks", "review") for e in run["data"][kind])
     assert run["data"]["pull_request"]["number"] == 7
     assert "Also show pending requests" in engine.guidance(run)
 

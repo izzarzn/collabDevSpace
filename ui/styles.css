@@ -43,3 +43,22 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .timeline li.wait { border-color: var(--warn); }
 .timeline .meta { color: var(--muted); font-size: 12px; }
 .timeline pre { white-space: pre-wrap; background: #f3f4f6; padding: 6px; border-radius: 4px; max-height: 200px; overflow: auto; }
+.accordion details { border: 1px solid var(--border); border-left: 4px solid var(--border); border-radius: 6px; padding: 6px 10px; margin: 6px 0; }
+.accordion details.done { border-left-color: var(--ok); }
+.accordion details.active { border-left-color: var(--primary); }
+.accordion details.waiting { border-left-color: var(--warn); }
+.accordion details.failed, .accordion details.escalated { border-left-color: var(--bad); }
+.accordion summary { cursor: pointer; display: flex; gap: 10px; align-items: center; }
+.accordion .step-name { font-weight: 600; min-width: 100px; }
+.badge.step-done { background: #dcfce7; color: var(--ok); }
+.badge.step-active { background: #dbeafe; color: #1e40af; }
+.badge.step-waiting { background: #fef3c7; color: var(--warn); }
+.badge.step-failed, .badge.step-escalated { background: #fee2e2; color: var(--bad); }
+.entries { font-size: 13px; padding-left: 18px; }
+.entries li.superseded { color: var(--muted); text-decoration: line-through; }
+.docs { list-style: none; padding: 0; margin: 4px 0; }
+.docs li { display: flex; gap: 8px; align-items: center; padding: 3px 0; font-size: 13px; }
+.docs code { flex: 1; overflow-wrap: anywhere; }
+button.small { padding: 3px 8px; font-size: 12px; }
+.preview-head { justify-content: space-between; align-items: center; }
+.preview pre { white-space: pre-wrap; background: #f3f4f6; padding: 8px; border-radius: 4px; max-height: 480px; overflow: auto; font-size: 12px; }
