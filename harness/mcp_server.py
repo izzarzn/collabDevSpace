@@ -15,12 +15,13 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
-from .checks import run_checks
+from .checks import Capture, run_checks
 from .config import Settings
 from .policy import HarnessError, Member
 from .repo import detect_profile, sync_workspace, validate_repo_url
+from .run_store import RunStore
 from .scope import AcceptanceCriterion, Analysis, Question, Task
-from .workflow import Engine
+from .workflow import Engine, versions
 
 INSTRUCTIONS = """Build Room harness. Every feature build is a run that moves through fixed stages.
 Always call get_run first and follow its next_step. Only call the tools in policy.allowed_tools:
@@ -82,7 +83,7 @@ class _ToolRegistry:
         return lambda fn: self.server.tool()(_readable_errors(fn))
 
 
-def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
+def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = None) -> MCPServer:
     server = MCPServer(name="buildroom", title="Build Room", instructions=INSTRUCTIONS, version="0.1.0")
     mcp = _ToolRegistry(server)
     locks: dict[str, asyncio.Lock] = {}
@@ -248,8 +249,13 @@ def create_mcp(engine: Engine, settings: Settings) -> MCPServer:
                     sync_workspace, run["repo_url"], dest, run["branch"], settings.git_token,
                     commit_sha.strip().lower()
                 )
+                profile = run["data"]["repo_profile"]
+                capture = Capture(
+                    run_store, run_id, len(versions(run["data"], "checks")) + 1,
+                    profile.get("base_sha") or f"origin/{run['base_branch']}", sha,
+                ) if run_store else None
                 outcome = await anyio.to_thread.run_sync(
-                    run_checks, dest, run["data"]["repo_profile"], engine.pipeline.checks, settings.secret_values()
+                    run_checks, dest, profile, engine.pipeline.checks, settings.secret_values(), capture
                 )
                 return tracked(run_id, engine.record_checks(member, run_id, sha, outcome))
 

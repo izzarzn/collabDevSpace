@@ -41,6 +41,21 @@
     <p data-f="idea" class="idea"></p>
     <ol class="stepper" data-f="stages"></ol>
     <div class="card next"><strong>Next step:</strong> <span data-f="next"></span></div>
+    <div class="card">
+      <h3>Progress</h3>
+      <div class="accordion" data-f="steps"><p class="muted">Waiting for the first projection...</p></div>
+    </div>
+    <div class="card">
+      <h3>Reports and artifacts</h3>
+      <ul class="docs" data-f="docs"></ul>
+      <div class="preview hidden" data-f="preview">
+        <div class="row preview-head">
+          <strong data-f="preview-name"></strong>
+          <button class="secondary" data-f="preview-close">Close</button>
+        </div>
+        <pre data-f="preview-text"></pre>
+      </div>
+    </div>
     <div class="card approval hidden" data-f="approval">
       <h3>Approval needed: <span data-f="gate"></span></h3>
       <div data-f="artifacts"></div>

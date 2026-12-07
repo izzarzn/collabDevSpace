@@ -4,22 +4,37 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.routing import Route
 
+from .broadcast import EVENTS_TOPIC, Broadcaster, TooManyStreams, manifest_topic
 from .config import ROOT_DIR, Settings, load_settings
+from .llm import llm_from_settings
 from .mcp_server import create_mcp
+from .metrics import METRICS
 from .notify import Notifier
 from .pipeline import load_pipeline
 from .policy import HarnessError, Member, PermissionDenied, authenticate, mask_secrets
+from .projector import Projector
+from .run_store import VIEW_NAMES, RunStore, validate_filename
 from .store import Store
 from .workflow import Engine
+
+log = logging.getLogger("buildroom.api")
+RUN_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
+MEDIA_TYPES = {".json": "application/json", ".md": "text/markdown"}
+
+
+class NotFound(HarnessError):
+    pass
 
 
 class AuthMiddleware:
@@ -63,28 +78,77 @@ class ResumeRequest(BaseModel):
     note: str = Field(default="", max_length=1000)
 
 
+def _file_response(name: str, text: str, download: bool) -> Response:
+    suffix = name[name.rfind("."):] if "." in name else ""
+    filename = name.rsplit("/", 1)[-1]  # validated: only [A-Za-z0-9._-]
+    return Response(text, media_type=f"{MEDIA_TYPES.get(suffix, 'text/plain')}; charset=utf-8", headers={
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Content-Disposition": f'{"attachment" if download else "inline"}; filename="{filename}"',
+    })
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     pipeline = load_pipeline(settings.pipeline_file)
     store = Store(settings.db_path)
     store.masker = lambda text: mask_secrets(text, settings.secret_values())
-    engine = Engine(store, pipeline, settings, Notifier(store, settings.teams_webhook_url, settings.public_url))
-    mcp = create_mcp(engine, settings)
+    notifier = Notifier(store, settings.teams_webhook_url, settings.public_url)
+    engine = Engine(store, pipeline, settings, notifier)
+    run_store = RunStore(settings.runs_dir, store, settings.secret_values())
+    broadcaster = Broadcaster()
+    llm = llm_from_settings(settings)
+    projector = Projector(run_store, llm, on_render=lambda run_id: broadcaster.publish(manifest_topic(run_id)))
+    run_store.subscribe(projector.notify)
+    store.add_commit_hook(run_store.mirror)
+    store.add_commit_hook(lambda _events: broadcaster.publish(EVENTS_TOPIC))
+    mcp = create_mcp(engine, settings, run_store)
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
+
+    def sync_all_runs() -> None:
+        """Repair the JSONL mirror after a crash and rebuild missing views."""
+        for run in store.list_runs(limit=100_000):
+            try:
+                full = run_store.needs_sync(run["id"])
+                METRICS.incr("startup.full_sync" if full else "startup.quick_pass")
+                added = run_store.sync_from_sqlite(run["id"]) if full else 0
+                if added or not all(run_store.view_path(run["id"], n).exists() for n in VIEW_NAMES):
+                    projector.reproject(run["id"])
+            except Exception:
+                log.exception("Startup sync failed for %s", run["id"])
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
+        broadcaster.bind(asyncio.get_running_loop())
+        await asyncio.to_thread(sync_all_runs)
         async with mcp.session_manager.run():
             yield
+        broadcaster.bind(None)
+        await asyncio.to_thread(projector.shutdown, 30)
+        if llm is not None:  # only after the projector: its synthesis threads still use the client
+            llm.close()
+        notifier.close()
         store.close()
 
     app = FastAPI(title="Build Room", version="0.1.0", lifespan=lifespan)
     app.state.engine = engine
+    app.state.run_store = run_store
+    app.state.projector = projector
+    app.state.broadcaster = broadcaster
     app.add_middleware(AuthMiddleware, store=store, pipeline=pipeline)
+
+    @app.exception_handler(TooManyStreams)
+    async def _too_many(_: Request, exc: TooManyStreams):
+        return JSONResponse({"error": str(exc)}, status_code=429, headers={"Retry-After": "10"})
 
     @app.exception_handler(PermissionDenied)
     async def _denied(_: Request, exc: PermissionDenied):
         return JSONResponse({"error": str(exc)}, status_code=403)
+
+    @app.exception_handler(NotFound)
+    async def _not_found(_: Request, exc: NotFound):
+        return JSONResponse({"error": str(exc)}, status_code=404)
 
     @app.exception_handler(HarnessError)
     async def _harness_error(_: Request, exc: HarnessError):
@@ -92,6 +156,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     def member_of(request: Request) -> Member:
         return request.state.member
+
+    def run_for(request: Request, run_id: str, permission: str = "view", action: str = "view build files") -> str:
+        if not RUN_ID.match(run_id) or len(run_id) > 100:
+            raise HarnessError("Invalid run id.")
+        if not store.get_run(run_id):
+            raise NotFound(f"Unknown run '{run_id}'.")
+        engine._require(member_of(request), permission, action, run_id)
+        return run_id
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -101,6 +173,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def me(request: Request) -> dict[str, Any]:
         m = member_of(request)
         return {"name": m.name, "role": m.role, "permissions": sorted(m.permissions)}
+
+    @app.get("/api/metrics")
+    def metrics(request: Request) -> dict[str, Any]:
+        engine._require(member_of(request), "view", "view metrics")
+        cache = run_store.cache_stats()
+        return {**METRICS.snapshot(), "gauges": {
+            "stream_subscribers": broadcaster.subscribers(),
+            "projector_tracked_runs": projector.tracked_runs(),
+            "event_cache_runs": cache["runs"],
+            "event_cache_events": cache["events"],
+        }}
 
     @app.get("/api/pipeline")
     def get_pipeline() -> dict[str, Any]:
@@ -128,27 +211,65 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def resume(run_id: str, body: ResumeRequest, request: Request) -> dict[str, Any]:
         return engine.resume(member_of(request), run_id, body.note)
 
+    @app.get("/api/runs/{run_id}/views/{name}")
+    def get_view(run_id: str, name: str, request: Request, download: bool = False) -> Response:
+        run_id = run_for(request, run_id)
+        name = validate_filename(name)
+        if name not in VIEW_NAMES:
+            raise HarnessError(f"Unknown view. Use one of: {', '.join(VIEW_NAMES)}.")
+        text = run_store.read_view(run_id, name)
+        if text is None:
+            raise NotFound(f"View '{name}' has not been rendered yet.")
+        return _file_response(name, text, download)
+
+    @app.get("/api/runs/{run_id}/artifacts/{filename:path}")
+    def get_artifact(run_id: str, filename: str, request: Request, download: bool = False) -> Response:
+        run_id = run_for(request, run_id)
+        name = validate_filename(filename)
+        text = run_store.read_artifact(run_id, name)
+        if text is None:
+            raise NotFound(f"Artifact '{name}' not found.")
+        return _file_response(name, text, download)
+
+    @app.post("/api/runs/{run_id}/reproject")
+    def reproject(run_id: str, request: Request) -> dict[str, Any]:
+        run_id = run_for(request, run_id, "resume_run", "rebuild build reports")
+        added = run_store.sync_from_sqlite(run_id)
+        projector.reproject(run_id)
+        flushed = projector.drain(run_id, timeout=30)
+        return {"backfilled": added, "flushed": flushed,
+                "views": [n for n in VIEW_NAMES if run_store.view_path(run_id, n).exists()]}
+
+    sse_headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+
+    @app.get("/api/runs/{run_id}/stream")
+    async def manifest_stream(run_id: str, request: Request) -> StreamingResponse:
+        """Server-Sent Events: the current views/ui_manifest.json on connect, then on every change."""
+        run_id = await asyncio.to_thread(run_for, request, run_id)
+        member = member_of(request).name
+        broadcaster.check_capacity(member)
+
+        async def read_manifest() -> str | None:
+            try:
+                text = await asyncio.to_thread(run_store.read_view, run_id, "ui_manifest.json")
+                return json.dumps(json.loads(text)) if text else None
+            except (OSError, ValueError):
+                return None
+
+        updates = broadcaster.snapshot_stream(manifest_topic(run_id), member, read_manifest, request.is_disconnected)
+        return StreamingResponse(updates, media_type="text/event-stream", headers=sse_headers)
+
     @app.get("/api/stream")
     async def stream(request: Request, after: int = 0) -> StreamingResponse:
         """Live event stream (Server-Sent Events). The dashboard and Channel read this."""
+        member = member_of(request).name
+        broadcaster.check_capacity(member)
 
-        async def events():
-            last, idle = after, 0
-            while not await request.is_disconnected():
-                batch = store.events_after(last, limit=200)
-                for event in batch:
-                    last = event["id"]
-                    yield f"id: {event['id']}\ndata: {json.dumps(event)}\n\n"
-                if batch:
-                    idle = 0
-                    continue
-                idle += 1
-                if idle % 15 == 0:
-                    yield ": keepalive\n\n"
-                await asyncio.sleep(1)
+        async def read_after(last: int) -> list[dict[str, Any]]:
+            return await asyncio.to_thread(store.events_after, last, None, 200)
 
-        return StreamingResponse(events(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        events = broadcaster.event_stream(member, read_after, after, request.is_disconnected, limit=200)
+        return StreamingResponse(events, media_type="text/event-stream", headers=sse_headers)
 
     # MCP endpoint (agents): POST/GET/DELETE /mcp
     mcp_route = next(r for r in mcp_app.routes if isinstance(r, Route) and r.path == "/mcp")

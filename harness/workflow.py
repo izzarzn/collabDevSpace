@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import re
 import secrets
+from datetime import UTC, datetime
 from typing import Any
 
 from .checks import compact_results
+from .checks import compact_event
 from .config import Settings
 from .notify import Notifier
 from .pipeline import Pipeline, StageDef
@@ -31,10 +33,40 @@ STAGE_CONTEXT: dict[str, tuple[str, ...]] = {
     "review": ("conventions", "spec", "plan", "checks"),
     "pull_request": ("spec", "plan", "scope", "checks", "pull_request"),
 }
+VERSIONED = ("spec", "plan", "checks", "review")
+_REQUIREMENT_KIND = {"spec": "spec", "plan": "plan", "checks_passed": "checks", "review_passed": "review"}
 
 
 def _slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:40] or "feature"
+
+
+def _ms_since(stamp: Any) -> int | None:
+    """Milliseconds since an ISO timestamp written by store.now(); None for runs that predate it."""
+    try:
+        then = datetime.fromisoformat(stamp)
+    except (TypeError, ValueError):
+        return None
+    if then.tzinfo is None:
+        then = then.replace(tzinfo=UTC)
+    return max(int((datetime.now(UTC) - then).total_seconds() * 1000), 0)
+
+
+def versions(data: dict[str, Any], kind: str) -> list[dict[str, Any]]:
+    """Append-only versions of a stage result. Older runs stored a single dict; it becomes version 1."""
+    entries = data.get(kind)
+    if isinstance(entries, dict):
+        legacy = dict(entries)
+        if kind == "checks":
+            data.setdefault("checks_failed_attempts", legacy.pop("failed_attempts", 0))
+        entries = [{"id": f"{kind}-v1", "version": 1, "status": "active", "triggered_by": "initial", **legacy}] if legacy else []
+        data[kind] = entries
+    return entries if isinstance(entries, list) else []
+
+
+def current(data: dict[str, Any], kind: str) -> dict[str, Any] | None:
+    entries = versions(data, kind)
+    return entries[-1] if entries and entries[-1]["status"] == "active" else None
 
 
 class Engine:
@@ -95,10 +127,10 @@ class Engine:
             "spec_kit": not self._spec_kit_required() or not self._spec_kit_gaps(run),
             "scope_ready": data.get("scope", {}).get("decision") in ("proceed", "assume")
             and (data["scope"]["decision"] != "assume" or bool(data["scope"].get("assumptions"))),
-            "spec": bool(data.get("spec")),
-            "plan": bool(data.get("plan")),
-            "checks_passed": bool(data.get("checks", {}).get("passed")),
-            "review_passed": bool(data.get("review", {}).get("passed")),
+            "spec": bool(current(data, "spec")),
+            "plan": bool(current(data, "plan")),
+            "checks_passed": bool((current(data, "checks") or {}).get("passed")),
+            "review_passed": bool((current(data, "review") or {}).get("passed")),
             "pull_request": bool(data.get("pull_request")),
         }
         return [r for r in stage.requires if not checks[r]]
@@ -195,16 +227,33 @@ class Engine:
             run = self._load(conn, run_id)
             self._usage(run, run["current_stage"])["errors"] = 0
             self.store.update_run(conn, run)
+    def _append_version(self, run: dict[str, Any], kind: str, fields: dict[str, Any]) -> dict[str, Any]:
+        """Add a new version; the previous active one is kept but marked superseded."""
+        data = run["data"]
+        entries = versions(data, kind)
+        data[kind] = entries
+        new_id = f"{kind}-v{len(entries) + 1}"
+        triggers = data.get("triggers", {})
+        trigger = triggers.pop(kind, None) or (entries[-1]["id"] if entries else "initial")
+        if not triggers:
+            data.pop("triggers", None)
+        for entry in entries:
+            if entry["status"] == "active":
+                entry.update(status="superseded", superseded_by=new_id)
+        entry = {"id": new_id, "version": len(entries) + 1, "status": "active", "triggered_by": trigger, "at": now(),
+                 **fields}
+        entries.append(entry)
+        return entry
 
     # ------------------------------------------------------------ queries
     def view(self, run_id: str) -> dict[str, Any]:
         run = self.store.get_run(run_id)
         if not run:
             raise HarnessError(f"Unknown run '{run_id}'.")
-        current = self.pipeline.index(run["current_stage"])
+        at = self.pipeline.index(run["current_stage"])
         stages = [
             {"id": s.id, "title": s.title, "agent": s.agent, "gate": s.gate,
-             "state": "done" if i < current or run["status"] == COMPLETED else "current" if i == current else "todo"}
+             "state": "done" if i < at or run["status"] == COMPLETED else "current" if i == at else "todo"}
             for i, s in enumerate(self.pipeline.stages)
         ]
         stage = self.pipeline.stage(run["current_stage"])
@@ -215,6 +264,7 @@ class Engine:
             "missing_requirements": self._missing_requirements(run, stage),
             "pending_approval": self.store.pending_approval(run_id),
             "approvals": self.store.approvals_for_run(run_id),
+            "current": {kind: current(run["data"], kind) for kind in VERSIONED},
             "next_step": self.guidance(run),
             "policy": self._policy(run, stage),
             "limits": {"scope": self.pipeline.scope.model_dump(), "checks": self.pipeline.checks.model_dump()},
@@ -349,7 +399,7 @@ class Engine:
             run = {
                 "id": run_id, "title": title, "idea": idea, "repo_url": repo_url, "base_branch": base_branch,
                 "branch": f"buildroom/{run_id}-{_slug(title)}", "owner": member.name, "status": ACTIVE,
-                "current_stage": self.pipeline.stages[0].id, "data": {},
+                "current_stage": self.pipeline.stages[0].id, "data": {"stage_entered_at": now()},
             }
             self.store.insert_run(conn, run)
             self._event(conn, run, "run_started", member, {"title": title, "idea": idea, "repo_url": repo_url,
@@ -376,7 +426,11 @@ class Engine:
             for f in run["data"].get("feedback", []):
                 if f["back_to"] == from_stage:
                     f["addressed"] = True
-            self._event(conn, run, "stage_completed", member, {"summary": summary[:2000]})
+            payload: dict[str, Any] = {"summary": summary[:2000]}
+            duration = _ms_since(run["data"].get("stage_entered_at"))
+            if duration is not None:
+                payload["duration_ms"] = duration  # time in the stage, including waits for approval or resume
+            self._event(conn, run, "stage_completed", member, payload)
             nxt = self.pipeline.next_stage(from_stage)
             self._enter_stage(conn, run, nxt, member, notifications)
             self.store.update_run(conn, run)
@@ -388,6 +442,7 @@ class Engine:
         usage = run["data"].get("usage", {}).get(stage.id)
         if usage:  # every visit of a stage gets a fresh budget; total_calls keeps the cost history
             usage.update(calls=0, errors=0)
+        run["data"]["stage_entered_at"] = now()
         if stage.id == "done":
             run["status"] = COMPLETED
             self._event(conn, run, "run_completed", actor)
@@ -440,28 +495,40 @@ class Engine:
                 raise HarnessError(f"Approval {approval_id} is already {approval['status']}.")
             status = "approved" if decision == "approve" else "rejected"
             self.store.decide_approval(conn, approval_id, status, member.name, comment)
-            self._event(conn, run, f"approval_{status}", member, {"approval_id": approval_id, "gate": stage.title,
-                                                                  "comment": comment})
+            event, _ = self._event(conn, run, f"approval_{status}", member, {"approval_id": approval_id,
+                                                                             "gate": stage.title, "comment": comment})
             if status == "approved":
                 self._enter_stage(conn, run, self.pipeline.next_stage(stage.id), member, notifications)
             else:
                 run["data"].setdefault("feedback", []).append(
                     {"gate": stage.id, "back_to": stage.on_reject, "by": member.name, "comment": comment, "at": now()}
                 )
-                self._invalidate_from(run, stage.on_reject)
+                self._invalidate_from(conn, run, stage.on_reject, f"approval_rejected#{event['id']}")
                 self._enter_stage(conn, run, self.pipeline.stage(stage.on_reject), member, notifications)
             self.store.update_run(conn, run)
         self._send(notifications)
         return {"status": run["status"], "current_stage": run["current_stage"]}
 
-    def _invalidate_from(self, run: dict[str, Any], stage_id: str) -> None:
-        """Going back to a stage clears the results of that stage and every later stage,
-        so they must be produced again. The pull request is kept and updated."""
+    def _invalidate_from(self, conn, run: dict[str, Any], stage_id: str, trigger: str) -> None:
+        """Going back to a stage supersedes the results of that stage and every later stage,
+        so they must be produced again. Nothing is deleted. The pull request is kept and updated."""
+        data = run["data"]
+        superseded: list[str] = []
         start = self.pipeline.index(stage_id)
         for stage in self.pipeline.stages[start:]:
             for requirement in stage.requires:
-                if requirement in ("spec", "plan", "checks_passed", "review_passed"):
-                    run["data"].pop({"checks_passed": "checks", "review_passed": "review"}.get(requirement, requirement), None)
+                kind = _REQUIREMENT_KIND.get(requirement)
+                if not kind or not versions(data, kind):
+                    continue
+                for entry in versions(data, kind):
+                    if entry["status"] == "active":
+                        entry.update(status="superseded", superseded_by=trigger)
+                        superseded.append(entry["id"])
+                data.setdefault("triggers", {})[kind] = trigger
+                if kind == "checks":
+                    data["checks_failed_attempts"] = 0
+        if superseded:
+            self._event(conn, run, "entries_superseded", SYSTEM, {"entries": superseded, "triggered_by": trigger})
 
     def request_change(self, member: Member, run_id: str, text: str) -> dict[str, Any]:
         self._require(member, "request_change", "request a change", run_id)
@@ -479,9 +546,9 @@ class Engine:
             change = {"id": len(run["data"].get("change_requests", [])) + 1, "text": text, "by": member.name,
                       "status": "open", "at": now()}
             run["data"].setdefault("change_requests", []).append(change)
-            self._event(conn, run, "change_requested", member, {"change_id": change["id"], "text": text})
+            event, _ = self._event(conn, run, "change_requested", member, {"change_id": change["id"], "text": text})
             target = self.pipeline.change_request_stage
-            self._invalidate_from(run, target)
+            self._invalidate_from(conn, run, target, f"change_requested#{event['id']}")
             self._enter_stage(conn, run, self.pipeline.stage(target), member, notifications)
             self.store.update_run(conn, run)
         return {"status": run["status"], "current_stage": run["current_stage"], "change_id": change["id"]}
@@ -509,6 +576,7 @@ class Engine:
             usage = run["data"].get("usage", {}).get(run["current_stage"])
             if usage:  # a human resumed the run: new budget and error allowance for this stage
                 usage.update(calls=0, errors=0)
+            run["data"]["checks_failed_attempts"] = 0
             self._event(conn, run, "run_resumed", member, {"note": note[:1000]})
             self.store.update_run(conn, run)
         return {"status": run["status"], "current_stage": run["current_stage"]}
@@ -578,10 +646,12 @@ class Engine:
             self._require_stage(run, "spec")
             run["data"]["spec"] = {"path": path, "acceptance_criteria": [c.model_dump() for c in criteria],
                                    "open_clarifications": open_clarifications}
+            spec = self._append_version(run, "spec", {"path": path,
+                                                      "acceptance_criteria": [c.model_dump() for c in criteria]})
             for change in run["data"].get("change_requests", []):
                 if change["status"] == "open":
                     change["status"] = "applied"
-            self._event(conn, run, "spec_submitted", member, run["data"]["spec"])
+            self._event(conn, run, "spec_submitted", member, spec)
             self.store.update_run(conn, run)
             return {"next_step": self.guidance(run)}
 
@@ -611,7 +681,7 @@ class Engine:
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "plan")
-            spec = run["data"].get("spec")
+            spec = current(run["data"], "spec")
             if not spec:
                 raise HarnessError("No spec yet. The spec must be submitted before the plan.")
             validate_plan(tasks, [c["id"] for c in spec["acceptance_criteria"]], self.pipeline.scope)
@@ -621,6 +691,8 @@ class Engine:
             if analysis:
                 run["data"]["plan"]["analysis"] = analysis.model_dump()
             self._event(conn, run, "plan_submitted", member, run["data"]["plan"])
+            plan = self._append_version(run, "plan", {"path": path, "tasks": [t.model_dump() for t in tasks]})
+            self._event(conn, run, "plan_submitted", member, plan)
             self.store.update_run(conn, run)
             return {"next_step": self.guidance(run)}
 
@@ -638,21 +710,28 @@ class Engine:
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "checks_passed")
-            checks = run["data"].setdefault("checks", {"failed_attempts": 0})
-            checks.update({"sha": sha, "passed": outcome["passed"], "summary": outcome["summary"], "at": now()})
-            if not outcome["passed"]:
-                checks["failed_attempts"] = checks.get("failed_attempts", 0) + 1
-            attempts_left = max(self.pipeline.checks.max_retries - checks["failed_attempts"], 0)
-            self._event(conn, run, "checks_passed" if outcome["passed"] else "checks_failed", member,
-                        {"sha": sha, "summary": outcome["summary"], "results": outcome["results"],
-                         "failed_attempts": checks["failed_attempts"]})
-            if not outcome["passed"] and checks["failed_attempts"] > self.pipeline.checks.max_retries:
+            data = run["data"]
+            failed_attempts = data.get("checks_failed_attempts", 0) + (0 if outcome["passed"] else 1)
+            compact = compact_event(outcome)
+            tests = compact["tests"] or {}
+            entry = self._append_version(run, "checks", {
+                "attempt": outcome.get("attempt") or len(versions(data, "checks")) + 1,
+                "sha": sha, "passed": outcome["passed"], "summary": outcome["summary"],
+                "failed_attempts": failed_attempts,
+                "tests": {k: tests.get(k) for k in ("source", "passed", "failed", "skipped", "total")},
+                "artifact_refs": compact["artifact_refs"],
+            })
+            data["checks_failed_attempts"] = failed_attempts
+            attempts_left = max(self.pipeline.checks.max_retries - failed_attempts, 0)
+            self._event(conn, run, "checks_completed", member, {**entry, **compact})
+            if not outcome["passed"] and failed_attempts > self.pipeline.checks.max_retries:
                 escalate_reason = f"Checks still failing after {self.pipeline.checks.max_retries} fix attempts: {outcome['summary']}"
             self.store.update_run(conn, run)
         if escalate_reason:
             self.escalate(SYSTEM, run_id, escalate_reason)
         return {
             "passed": outcome["passed"],
+            "attempt": entry["attempt"],
             "summary": outcome["summary"],
             "results": compact_results(outcome["results"], self.pipeline.policies.max_output_chars),
             "fix_attempts_left": attempts_left,
@@ -670,8 +749,9 @@ class Engine:
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "review_passed")
-            run["data"]["review"] = {"passed": passed, "checklist": checklist, "findings": findings[:50]}
-            self._event(conn, run, "review_passed" if passed else "review_failed", member, run["data"]["review"])
+            review = self._append_version(run, "review", {"passed": passed, "checklist": checklist,
+                                                          "findings": findings[:50]})
+            event, _ = self._event(conn, run, "review_passed" if passed else "review_failed", member, review)
             if not passed:
                 # Send the work back to the build stage to fix the findings.
                 build_stage = next((s for s in self.pipeline.stages if s.id == "build"), None)
@@ -679,7 +759,7 @@ class Engine:
                     run["data"].setdefault("feedback", []).append(
                         {"gate": "review", "back_to": "build", "by": member.actor,
                          "comment": "; ".join(findings)[:2000], "at": now()})
-                    self._invalidate_from(run, "build")
+                    self._invalidate_from(conn, run, "build", f"review_failed#{event['id']}")
                     self._enter_stage(conn, run, build_stage, member, [])
             self.store.update_run(conn, run)
             return {"passed": passed, "current_stage": run["current_stage"], "next_step": self.guidance(run)}

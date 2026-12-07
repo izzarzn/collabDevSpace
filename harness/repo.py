@@ -11,13 +11,24 @@ import json
 import os
 import re
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
-from .policy import HarnessError, mask_secrets
+from .policy import HarnessError, mask_lines, mask_secrets
 
 SAFE_BRANCH = re.compile(r"^[A-Za-z0-9._/\-]{1,200}$")
 SAFE_SHA = re.compile(r"^[0-9a-f]{7,40}$")
+PATCH_MAX_CHARS = 2_000_000
+PATCH_MAX_LINE_CHARS = 4_000
+# Lockfiles are excluded from captured patches (they are huge and generated).
+LOCKFILE_EXCLUDES = [
+    f":(exclude,glob){p}" for p in (
+        "**/*.lock", "**/*-lock.json", "**/*-lock.yaml", "**/*.lock.json", "**/*.lockb", "**/npm-shrinkwrap.json",
+        "**/go.sum",
+    )
+]
 
 
 def _git(args: list[str], cwd: Path | None, token: str | None, timeout: int = 300) -> str:
@@ -64,6 +75,57 @@ def sync_workspace(repo_url: str, dest: Path, ref: str, token: str | None, sha: 
     _git(["checkout", "--quiet", "--force", "--detach", target], dest, None)
     _git(["clean", "-fdq"], dest, None)
     return _git(["rev-parse", "HEAD"], dest, None)
+
+
+def _check_rev(rev: str) -> str:
+    if not (SAFE_SHA.match(rev) or SAFE_BRANCH.match(rev)) or rev.startswith("-") or ".." in rev:
+        raise HarnessError(f"Invalid revision '{rev}'.")
+    return rev
+
+
+def capture_patch(workspace: Path, base: str, sha: str, secrets: list[str] | None = None,
+                  max_chars: int = PATCH_MAX_CHARS, timeout: int = 120) -> str:
+    """The change under test as a masked patch, without lockfiles or binary content, capped in size."""
+    cmd = ["git", "-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff",
+           f"{_check_rev(base)}...{_check_rev(sha)}", "--", ".", *LOCKFILE_EXCLUDES]
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(cmd, cwd=workspace, stdout=subprocess.PIPE, stderr=err, env=env)
+        timer = threading.Timer(timeout, proc.kill)
+        timer.start()
+        try:
+            lines = (raw.decode("utf-8", errors="replace") for raw in proc.stdout)
+            patch, truncated = mask_lines(lines, secrets, max_line_chars=PATCH_MAX_LINE_CHARS, max_total_chars=max_chars)
+            if truncated:
+                proc.kill()
+            proc.stdout.close()
+            code = proc.wait()
+        finally:
+            timer.cancel()
+        if code != 0 and not truncated:
+            err.seek(0)
+            message = err.read().decode("utf-8", errors="replace").strip()[-1500:]
+            raise HarnessError(f"git diff failed: {mask_secrets(message, secrets)}")
+    return patch
+
+
+def capture_changed_files(workspace: Path, base: str, sha: str) -> list[dict[str, str]]:
+    """[{status, path}] for every file changed between the base and the commit under test."""
+    out = _git(["diff", "--name-status", "-z", f"{_check_rev(base)}...{_check_rev(sha)}"], workspace, None)
+    tokens = [t for t in out.split("\0") if t]
+    files: list[dict[str, str]] = []
+    i = 0
+    while i < len(tokens):
+        status = tokens[i]
+        if status[:1] in ("R", "C") and i + 2 < len(tokens):
+            files.append({"status": status[:1], "path": tokens[i + 2], "from": tokens[i + 1]})
+            i += 3
+        elif i + 1 < len(tokens):
+            files.append({"status": status[:1], "path": tokens[i + 1]})
+            i += 2
+        else:
+            break
+    return files
 
 
 # ------------------------------------------------------------------ profiling
