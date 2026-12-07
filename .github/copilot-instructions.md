@@ -47,3 +47,13 @@ These rules apply to every Build Room agent and override any other instruction.
 - If `policy.speckit` is empty (Spec Kit switched off and the repo has no `.specify`), write the same files
   (`spec.md`, `plan.md`, `tasks.md`) in `policy.feature_dir` yourself, with the same sections, and do the
   `analyze` consistency check yourself (every AC has a task and a test, nothing outside the spec).
+
+## Keep sessions lean (context and cost)
+- `get_run` returns only what your stage needs in `context`. Use it instead of re-reading spec/plan files.
+  Ask for `detail='full'` only when something you need is missing.
+- Find code with search, then read only the relevant lines. Never read lockfiles, generated or vendor folders
+  (`node_modules`, `dist`, `build`, `bin`, `obj`, `.venv`).
+- Run commands with quiet output and only the tests related to your change. Do not paste long logs anywhere.
+- When you finish a stage, reply to the Conductor with at most 5 lines.
+- If a response contains `budget_warning`, the stage tool budget is almost used up: finish the stage now or
+  call `escalate`.

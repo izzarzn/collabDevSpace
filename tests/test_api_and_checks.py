@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from harness.api import create_app
-from harness.checks import run_checks, run_command
+from harness.checks import digest_output, run_checks, run_command
 from harness.pipeline import CheckRules
 from harness.policy import hash_token, mask_secrets
 from harness.repo import detect_profile, sync_workspace
@@ -104,6 +104,30 @@ def test_command_allowlist_and_masking(tmp_path: Path):
     assert blocked["status"] == "error" and "allowed" in blocked["output"]
     assert "ghp_" not in mask_secrets("token ghp_abcdefghijklmnopqrstuvwxyz123456")
     assert "s3cret-value" not in mask_secrets("x s3cret-value y", ["s3cret-value"])
+
+
+def test_digest_output_keeps_errors_and_tail():
+    assert digest_output("short output", 500) == "short output"
+    lines = [f"compiling module {i}" for i in range(500)]
+    lines[10] = "src/a.ts(3,1): error TS2304: Cannot find name 'x'."
+    lines[-1] = "Tests: 1 failed, 9 passed"
+    digest = digest_output("\n".join(lines), 600)
+    assert len(digest) <= 600
+    assert "error TS2304" in digest and "Tests: 1 failed, 9 passed" in digest
+    assert "compiling module 200" not in digest
+
+
+def test_mcp_get_run_detail_levels(client):
+    res = mcp_call(client, "bra_asha", "tools/call", {"name": "start_run", "arguments": {
+        "title": "Leave widget", "idea": "Show leave balance", "repo_url": "https://github.com/org/repo"}})
+    run_id = json.loads(res.json()["result"]["content"][0]["text"])["run"]["id"]
+    res = mcp_call(client, "bra_asha", "tools/call", {"name": "get_run", "arguments": {"run_id": run_id}}, id_=2)
+    view = json.loads(res.json()["result"]["content"][0]["text"])
+    assert view["context"] == {"idea": "Show leave balance"} and "approvals" not in view
+    assert "get_run" in view["policy"]["allowed_tools"]
+    run = client.get(f"/api/runs/{run_id}", headers={"Authorization": "Bearer brh_priya"}).json()["run"]
+    usage = run["data"]["usage"]["intake"]
+    assert usage["calls"] == 1 and usage["response_chars"] > 0
 
 
 def _git(cwd: Path, *args: str) -> str:

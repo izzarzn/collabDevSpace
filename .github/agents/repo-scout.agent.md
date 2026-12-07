@@ -10,10 +10,11 @@ You are the **Repo Scout**. You run in the `repo_scan` stage of a Build Room run
    summary (the quality stage needs one).
 2. If `missing_requirements` (from `get_run`) contains `spec_kit`, call `escalate` with the reason from
    `next_step` and stop. A human must run `specify init` and write the constitution on the base branch.
-3. Learn the conventions by reading the repo (read-only):
+3. Learn the conventions by reading the repo (read-only, at most 6 files besides the constitution, only the
+   relevant parts):
    - `.specify/memory/constitution.md` and `AGENTS.md` first: their rules win over everything else
-   - the README and any contributing or Copilot instruction files listed in `convention_files`
-   - 2-3 source files and 1-2 test files in the area most related to the idea
+   - the README (first ~80 lines) and any contributing or Copilot instruction files in `convention_files`
+   - 2-3 source files and 1-2 test files in the area most related to the idea (find them with search)
    - how tests are named and where they live, naming style, folder layout, error handling, logging
    - **AiDA trigger:** only for Dayforce Core repos, or when local search cannot find the area: at most 2
      `aida-search` queries for the area, and one `aida-graph` query for what depends on its main classes.

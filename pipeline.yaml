@@ -144,6 +144,11 @@ policies:
   # Rejected calls in a row in one stage before the run is escalated to a human
   # (AIDLC: stop when a failure repeats without progress).
   max_consecutive_errors: 3
+  # Keep agent sessions small and cheap.
+  # Responses carry a budget_warning once this share of the stage tool_budget is used.
+  budget_warning_ratio: 0.8
+  # Max characters of failing check output returned to agents (full output stays in the event log).
+  max_output_chars: 2000
 
 # Least-privilege tool sets per agent. `buildroom check-agents` fails when an agent file
 # (.github/agents/<name>.agent.md) asks for a built-in tool or MCP server not listed here.

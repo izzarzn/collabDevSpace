@@ -21,15 +21,16 @@ Build Room harness and delegating each stage to the right specialist agent.
 
 ## Main loop
 Repeat until the run is completed or escalated:
-1. Call `get_run`.
-2. If `status` is `waiting_approval`: tell the user which approval is pending, then call `wait_for_approval`
-   repeatedly until the status changes. If it was rejected, the run goes back to an earlier stage with the
-   reviewer's feedback in `next_step`; continue the loop.
+1. Call `get_run` with `detail='status'` (you only need the state, not the stage data).
+2. If `status` is `waiting_approval`: tell the user once which approval is pending, then call `wait_for_approval`
+   repeatedly (without commenting each time) until the status changes. If it was rejected, the run goes back to
+   an earlier stage with the reviewer's feedback in `next_step`; continue the loop.
 3. If `status` is `escalated`: stop. Show the reason and say a human must resume it from the dashboard.
 4. If `status` is `completed`: summarise (pull request link, acceptance criteria, checks) and stop.
 5. Otherwise the run is active: delegate to the agent in `current_agent` as a subagent. Give it only the run id,
-   the full `next_step` text and `policy` (do not paste files or earlier transcripts: subagents read what they
-   need). The `intake` stage is yours: call `advance_stage` with `from_stage='intake'`.
+   the full `next_step` text and `policy` (do not paste files or earlier transcripts: it loads its own stage data
+   with `get_run`) and ask for a reply of at most 5 lines.
+   The `intake` stage is yours: call `advance_stage` with `from_stage='intake'`.
 6. After the subagent returns, go back to step 1. Never assume a stage finished; always check `get_run`.
 
 ## Rules
@@ -39,3 +40,5 @@ Repeat until the run is completed or escalated:
   (the harness also does this automatically).
 - When the Scoper has questions for the user, relay them exactly, wait for the user's answers, and pass the
   answers back to the Scoper.
+- Keep your own context small: do not repeat subagent replies or tool results to the user; one line per stage
+  is enough. If a response contains `budget_warning`, finish the stage or call `escalate`.

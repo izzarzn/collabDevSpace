@@ -6,6 +6,7 @@ import re
 import secrets
 from typing import Any
 
+from .checks import compact_results
 from .config import Settings
 from .notify import Notifier
 from .pipeline import Pipeline, StageDef
@@ -16,6 +17,20 @@ from .store import Store, now
 
 ACTIVE, WAITING, ESCALATED, COMPLETED = "active", "waiting_approval", "escalated", "completed"
 SYSTEM = "system"
+DETAILS = ("status", "stage", "full")
+
+# What each stage's agent needs from the run. Everything else stays out of the agent's context.
+STAGE_CONTEXT: dict[str, tuple[str, ...]] = {
+    "intake": ("idea",),
+    "repo_scan": ("idea",),
+    "scope": ("idea", "stack", "conventions", "scope"),
+    "spec": ("idea", "conventions", "scope", "spec", "change_requests"),
+    "plan": ("conventions", "commands", "spec", "plan"),
+    "build": ("conventions", "commands", "spec", "plan"),
+    "quality": ("commands", "checks"),
+    "review": ("conventions", "spec", "plan", "checks"),
+    "pull_request": ("spec", "plan", "scope", "checks", "pull_request"),
+}
 
 
 def _slug(text: str) -> str:
@@ -193,7 +208,6 @@ class Engine:
             for i, s in enumerate(self.pipeline.stages)
         ]
         stage = self.pipeline.stage(run["current_stage"])
-        usage = run["data"].get("usage", {}).get(stage.id, {})
         return {
             "run": run,
             "stages": stages,
@@ -202,15 +216,84 @@ class Engine:
             "pending_approval": self.store.pending_approval(run_id),
             "approvals": self.store.approvals_for_run(run_id),
             "next_step": self.guidance(run),
-            "policy": {
-                "allowed_tools": self.pipeline.allowed_tools(stage.id),
-                "speckit": self._speckit_commands(run, stage),
-                "feature_dir": self._feature_dir(run_id),
-                "tool_budget": self.pipeline.tool_budget(stage.id),
-                "tool_calls_used": usage.get("calls", 0),
-            },
+            "policy": self._policy(run, stage),
             "limits": {"scope": self.pipeline.scope.model_dump(), "checks": self.pipeline.checks.model_dump()},
         }
+
+    def _policy(self, run: dict[str, Any], stage: StageDef) -> dict[str, Any]:
+        usage = run["data"].get("usage", {}).get(stage.id, {})
+        return {
+            "allowed_tools": self.pipeline.allowed_tools(stage.id),
+            "speckit": self._speckit_commands(run, stage),
+            "feature_dir": self._feature_dir(run["id"]),
+            "tool_budget": self.pipeline.tool_budget(stage.id),
+            "tool_calls_used": usage.get("calls", 0),
+        }
+
+    def agent_view(self, run_id: str, detail: str = "stage") -> dict[str, Any]:
+        """A small view for agents. 'status' is enough to drive the loop, 'stage' adds only the data the
+        current stage needs, 'full' is the complete dashboard view."""
+        if detail not in DETAILS:
+            raise HarnessError(f"detail must be one of {', '.join(DETAILS)}.")
+        if detail == "full":
+            return self.view(run_id)
+        run = self.store.get_run(run_id)
+        if not run:
+            raise HarnessError(f"Unknown run '{run_id}'.")
+        stage = self.pipeline.stage(run["current_stage"])
+        pending = self.store.pending_approval(run_id)
+        brief: dict[str, Any] = {
+            "run": {k: run[k] for k in ("id", "title", "owner", "status", "current_stage", "branch", "base_branch",
+                                     "repo_url")},
+            "current_agent": stage.agent,
+            "progress": f"{self.pipeline.index(stage.id) + 1}/{len(self.pipeline.stages)}",
+            "missing_requirements": self._missing_requirements(run, stage),
+            "pending_approval": {"id": pending["id"], "stage": pending["stage"]} if pending else None,
+            "next_step": self.guidance(run),
+            "policy": self._policy(run, stage),
+        }
+        if detail == "stage":
+            brief["context"] = self._stage_context(run, stage.id)
+        return brief
+
+    def _stage_context(self, run: dict[str, Any], stage_id: str) -> dict[str, Any]:
+        data = run["data"]
+        profile = data.get("repo_profile") or {}
+        scope = data.get("scope") or {}
+        checks = data.get("checks")
+        available = {
+            "idea": lambda: run["idea"],
+            "stack": lambda: profile.get("stack"),
+            "conventions": lambda: profile.get("conventions"),
+            "commands": lambda: profile.get("commands"),
+            "scope": lambda: {k: scope[k] for k in ("decision", "rounds_used", "open_questions", "answers",
+                                                    "assumptions") if scope.get(k)} or None,
+            "spec": lambda: data.get("spec"),
+            "plan": lambda: data.get("plan"),
+            "change_requests": lambda: [c["text"] for c in data.get("change_requests", []) if c["status"] == "open"],
+            "checks": lambda: {k: checks.get(k) for k in ("sha", "passed", "summary", "failed_attempts")}
+            if checks else None,
+            "pull_request": lambda: data.get("pull_request"),
+        }
+        context = {key: available[key]() for key in STAGE_CONTEXT.get(stage_id, ())}
+        return {k: v for k, v in context.items() if v}
+
+    def record_usage(self, run_id: str, response_chars: int) -> str | None:
+        """Add a tool response's size to the stage usage (calls are metered by guard_tool); together they are
+        the cost signal for agent sessions. Returns a warning when the stage tool budget is almost used up."""
+        with self.store.tx() as conn:
+            run = self.store.get_run(run_id, conn)
+            if not run:
+                return None
+            stage = run["current_stage"]
+            usage = self._usage(run, stage)
+            usage["response_chars"] = usage.get("response_chars", 0) + response_chars
+            self.store.update_run(conn, run)
+        budget = self.pipeline.tool_budget(stage)
+        if usage["calls"] < max(1, round(budget * self.pipeline.policies.budget_warning_ratio)):
+            return None
+        return (f"Budget: {usage['calls']} of {budget} Build Room calls used in stage '{stage}'. "
+                "Finish this stage now, or call escalate if you are stuck.")
 
     def guidance(self, run: dict[str, Any]) -> str:
         if run["status"] != ACTIVE:
@@ -571,7 +654,7 @@ class Engine:
         return {
             "passed": outcome["passed"],
             "summary": outcome["summary"],
-            "results": outcome["results"],
+            "results": compact_results(outcome["results"], self.pipeline.policies.max_output_chars),
             "fix_attempts_left": attempts_left,
             "escalated": bool(escalate_reason),
             "next_step": "Stop. A human must help; the run is escalated." if escalate_reason else self.guidance(

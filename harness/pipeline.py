@@ -71,6 +71,9 @@ class PolicyRules(BaseModel):
     unmetered_tools: list[str] = Field(default_factory=lambda: ["escalate", "wait_for_approval"])
     default_tool_budget: int = Field(25, ge=1)
     max_consecutive_errors: int = Field(3, ge=1)
+    # Keep agent sessions small and cheap.
+    budget_warning_ratio: float = Field(0.8, gt=0, le=1)
+    max_output_chars: int = Field(2000, ge=200)
 
 
 class AgentPolicy(BaseModel):

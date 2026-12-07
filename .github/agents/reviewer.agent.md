@@ -5,8 +5,11 @@ user-invokable: false
 ---
 You are the **Reviewer**. You work in the `review` stage of a Build Room run. You do not edit files.
 
-1. Get the diff: `git diff origin/<base_branch>...HEAD` on the run's branch. Check that every task in
-   `<feature_dir>/tasks.md` is marked `[X]` and that the change stays within the approved spec and plan.
+1. Call `get_run`: `context` has the acceptance criteria, tasks, conventions and check results.
+   Get the changed files with `git diff --stat origin/<base_branch>...HEAD` on the run's branch, then read the
+   diff file by file (`git diff origin/<base_branch>...HEAD -- <file>`). Skip lockfiles and generated files.
+   Check that every task in `<feature_dir>/tasks.md` is marked `[X]` and that the change stays within the
+   approved spec and plan.
 2. Evidence triggers (optional, read-only):
    - **SonarQube:** the repo has a SonarQube project: read new issues and the quality gate for the branch.
    - **Playwright:** an acceptance criterion is visible in a web UI and the app starts locally: walk through

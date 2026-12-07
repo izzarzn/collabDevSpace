@@ -240,3 +240,58 @@ def test_start_run_retry_with_client_key_returns_same_run(engine, people):
     b = engine.start_run(people["asha_agent"], "Feature", "Idea text here", "https://github.com/o/r", client_key="k1")
     assert a["id"] == b["id"]
     assert len(engine.store.list_runs()) == 1
+
+
+def test_agent_view_returns_only_what_the_stage_needs(engine, people):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id)
+    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+
+    stage = engine.agent_view(run_id)
+    assert stage["run"]["current_stage"] == "build" and stage["current_agent"] == "builder"
+    assert set(stage["context"]) == {"spec", "plan"}  # no conventions/commands recorded in this test
+    assert "approvals" not in stage and "limits" not in stage and "data" not in stage["run"]
+
+    status = engine.agent_view(run_id, "status")
+    assert "context" not in status and status["next_step"]
+    full = engine.agent_view(run_id, "full")
+    assert len(str(status)) < len(str(stage)) < len(str(full))
+    with pytest.raises(HarnessError, match="detail"):
+        engine.agent_view(run_id, "everything")
+
+
+def test_check_results_for_agents_are_compact_but_log_keeps_full_output(engine, people):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id)
+    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.advance(people["asha_agent"], run_id, "build")
+    noise = "\n".join(f"  ok line {i}" for i in range(2000))
+    outcome = {"passed": False, "summary": "Failed: test.", "results": [
+        {"name": "build", "status": "passed", "command": "npm run build", "exit_code": 0, "output": noise},
+        {"name": "test", "status": "failed", "command": "npm test", "exit_code": 1,
+         "output": "AssertionError: expected 0 to equal 5\n" + noise},
+    ]}
+    result = engine.record_checks(people["asha_agent"], run_id, "def5678", outcome)
+
+    build, test = result["results"]
+    assert build == {"name": "build", "status": "passed"}
+    assert len(test["output"]) <= engine.pipeline.policies.max_output_chars
+    assert "AssertionError: expected 0 to equal 5" in test["output"]
+    logged = [e for e in engine.store.events_after(0, run_id) if e["type"] == "checks_failed"][0]
+    assert len(logged["payload"]["results"][1]["output"]) > len(test["output"])
+
+
+def test_response_size_is_counted_per_stage_with_budget_warning(engine, people):
+    run_id = start(engine, people)
+    agent = people["asha_agent"]
+    warn_at = round(engine.pipeline.tool_budget("intake") * engine.pipeline.policies.budget_warning_ratio)
+    for _ in range(warn_at - 1):
+        engine.guard_tool(agent, run_id, "get_run")
+        assert engine.record_usage(run_id, 100) is None
+    engine.guard_tool(agent, run_id, "get_run")
+    assert "Finish this stage" in engine.record_usage(run_id, 100)
+
+    usage = engine.store.get_run(run_id)["data"]["usage"]["intake"]
+    assert usage["calls"] == warn_at and usage["response_chars"] == 100 * warn_at
+    engine.advance(agent, run_id, "intake")
+    assert engine.record_usage(run_id, 100) is None  # budget is per stage
