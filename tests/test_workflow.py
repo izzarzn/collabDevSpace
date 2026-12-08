@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from harness.policy import HarnessError, PermissionDenied
+from harness.policy import HarnessError, Member, PermissionDenied
 from harness.scope import AcceptanceCriterion, Analysis, Question, Task
 from harness.workflow import current
 
@@ -14,6 +14,17 @@ SPEC_KIT = {"initialized": True, "constitution": True, "agents_md": True,
             "commands": ["analyze", "clarify", "implement", "plan", "specify", "tasks"]}
 PROFILE = {"stack": ["node"], "commands": {}, "spec_kit": SPEC_KIT}
 ANALYSIS_OK = Analysis(critical=0, high=0, constitution_ok=True, summary="Consistent.")
+
+# pipeline.yaml lets every role approve; these keep the engine's role checks covered.
+STRICT_PERMISSIONS = {
+    "viewer": {"view", "comment"},
+    "builder": {"view", "comment", "start_run", "request_change", "resume_run"},
+    "approver": {"view", "comment", "start_run", "request_change", "resume_run", "approve_gate"},
+}
+
+
+def strict(name, role):
+    return Member(name=name, role=role, permissions=frozenset(STRICT_PERMISSIONS[role]), kind="human")
 
 
 def start(engine, people):
@@ -110,15 +121,50 @@ def test_self_approval_and_wrong_role_are_blocked_and_logged(engine, people):
     approval = engine.store.pending_approval(run_id)
 
     with pytest.raises(PermissionDenied):
-        engine.decide(people["asha"], approval["id"], "approve")  # owner + builder role
+        engine.decide(strict("asha", "builder"), approval["id"], "approve")  # owner + builder role
     with pytest.raises(PermissionDenied):
-        engine.decide(people["vik"], approval["id"], "approve")  # viewer
+        engine.decide(strict("vik", "viewer"), approval["id"], "approve")
     with pytest.raises(PermissionDenied):
         engine.decide(people["asha_agent"], approval["id"], "approve")  # agents never approve
 
     blocked = [e for e in engine.store.events_after(0, run_id) if e["type"] == "action_blocked"]
     assert len(blocked) >= 2
     assert engine.store.pending_approval(run_id)["status"] == "pending"
+
+
+def start_as(engine, member):
+    return engine.start_run(member, "Leave balance widget", "Show leave balance on dashboard",
+                            "https://github.com/org/repo")["id"]
+
+
+def to_gate_spec_as(engine, member):
+    run_id = start_as(engine, member)
+    engine.advance(member, run_id, "intake")
+    engine.save_repo_profile(member, run_id, PROFILE, "abc1234")
+    engine.advance(member, run_id, "repo_scan")
+    engine.assess(member, run_id, CLEAR, [])
+    engine.advance(member, run_id, "scope")
+    engine.submit_spec(member, run_id, f"specs/{run_id}/spec.md",
+                       [AcceptanceCriterion(id="AC-1", text="Balance is shown per leave type")])
+    engine.advance(member, run_id, "spec")
+    return run_id
+
+
+def test_owner_can_approve_own_gate_when_allowed_and_it_is_recorded(engine, people):
+    engine.pipeline = engine.pipeline.model_copy(update={"allow_self_approval": True})
+    run_id = to_gate_spec_as(engine, people["raj"])
+
+    engine.decide(people["raj"], engine.store.pending_approval(run_id)["id"], "approve")
+    approved = engine.store.find_events("approval_approved", run_id)
+    assert approved and approved[-1]["payload"]["self_approval"] is True
+
+
+def test_owner_cannot_approve_own_gate_when_not_allowed(engine, people):
+    engine.pipeline = engine.pipeline.model_copy(update={"allow_self_approval": False})
+    run_id = to_gate_spec_as(engine, people["raj"])
+
+    with pytest.raises(PermissionDenied, match="cannot approve"):
+        engine.decide(people["raj"], engine.store.pending_approval(run_id)["id"], "approve")
 
 
 def test_release_gate_needs_release_manager(engine, people):
@@ -134,7 +180,14 @@ def test_release_gate_needs_release_manager(engine, people):
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
     with pytest.raises(PermissionDenied):
-        engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+        engine.decide(strict("priya", "approver"), engine.store.pending_approval(run_id)["id"], "approve")
+
+
+def test_every_human_role_can_approve_with_shipped_pipeline(engine, people):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id)
+    engine.decide(people["vik"], engine.store.pending_approval(run_id)["id"], "approve")  # viewer
+    assert engine.store.get_run(run_id)["current_stage"] == "build"
 
 
 def test_reject_sends_back_with_feedback(engine, people):

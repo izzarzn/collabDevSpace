@@ -98,6 +98,10 @@ stages:
 # Where a change request sends the build back to.
 change_request_stage: spec
 
+# Whether the person who started a build may approve its gates (role checks still apply,
+# agents can never approve, and every self-approval is recorded in the event log).
+allow_self_approval: true
+
 scope:
   max_question_rounds: 2
   max_questions_per_round: 5
@@ -180,7 +184,8 @@ agents:
     mcp: [buildroom, github, atlassian-mcp-server]
 
 roles:
-  viewer: [view, comment]
-  builder: [view, comment, start_run, request_change, resume_run]
-  approver: [view, comment, start_run, request_change, resume_run, approve_gate]
+  # Every human role can approve any gate; agents still can never approve.
+  viewer: [view, comment, approve_gate, approve_release]
+  builder: [view, comment, start_run, request_change, resume_run, approve_gate, approve_release]
+  approver: [view, comment, start_run, request_change, resume_run, approve_gate, approve_release]
   release_manager: [view, comment, start_run, request_change, resume_run, approve_gate, approve_release]

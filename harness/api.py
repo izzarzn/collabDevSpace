@@ -26,6 +26,7 @@ from .policy import HarnessError, Member, PermissionDenied, authenticate, mask_s
 from .projector import Projector
 from .run_store import VIEW_NAMES, RunStore, validate_filename
 from .store import Store
+from .teams import build_notifications
 from .workflow import Engine
 
 log = logging.getLogger("buildroom.api")
@@ -94,7 +95,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     pipeline = load_pipeline(settings.pipeline_file)
     store = Store(settings.db_path)
     store.masker = lambda text: mask_secrets(text, settings.secret_values())
-    notifier = Notifier(store, settings.teams_webhook_url, settings.public_url)
+    # Teams cards come from TeamsNotifications; the per-gate notifier would post duplicates.
+    notifier = Notifier(store, None, settings.public_url)
     engine = Engine(store, pipeline, settings, notifier)
     run_store = RunStore(settings.runs_dir, store, settings.secret_values())
     broadcaster = Broadcaster()
@@ -105,6 +107,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store.add_commit_hook(lambda _events: broadcaster.publish(EVENTS_TOPIC))
     mcp = create_mcp(engine, settings, run_store)
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
+    teams = build_notifications(store, settings)
 
     def sync_all_runs() -> None:
         """Repair the JSONL mirror after a crash and rebuild missing views."""
@@ -118,10 +121,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             except Exception:
                 log.exception("Startup sync failed for %s", run["id"])
 
+    async def teams_loop() -> None:
+        while True:
+            try:
+                await asyncio.to_thread(teams.tick)
+            except Exception:
+                log.exception("Teams sync failed; will retry.")
+            await asyncio.sleep(settings.teams_poll_seconds)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI):
         broadcaster.bind(asyncio.get_running_loop())
         await asyncio.to_thread(sync_all_runs)
+        task = asyncio.create_task(teams_loop()) if teams else None
         async with mcp.session_manager.run():
             yield
         broadcaster.bind(None)
@@ -129,6 +141,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if llm is not None:  # only after the projector: its synthesis threads still use the client
             llm.close()
         notifier.close()
+        if task:
+            task.cancel()
+            teams.client.close()
         store.close()
 
     app = FastAPI(title="Build Room", version="0.1.0", lifespan=lifespan)
@@ -136,6 +151,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.run_store = run_store
     app.state.projector = projector
     app.state.broadcaster = broadcaster
+    app.state.teams = teams
     app.add_middleware(AuthMiddleware, store=store, pipeline=pipeline)
 
     @app.exception_handler(TooManyStreams)
