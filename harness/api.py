@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import json
 import logging
 import re
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints, field_validator
 from starlette.routing import Route
 
 from .broadcast import EVENTS_TOPIC, Broadcaster, TooManyStreams, manifest_topic
@@ -27,11 +29,12 @@ from .projector import Projector
 from .run_store import VIEW_NAMES, RunStore, validate_filename
 from .store import Store
 from .teams import build_notifications
-from .workflow import Engine
+from .workflow import MAX_ATTACHMENT_BYTES, Engine
 
 log = logging.getLogger("buildroom.api")
 RUN_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
 MEDIA_TYPES = {".json": "application/json", ".md": "text/markdown"}
+JiraKey = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9]{1,15}-\d{1,7}$")]
 
 
 class NotFound(HarnessError):
@@ -77,6 +80,61 @@ class ChangeRequest(BaseModel):
 
 class ResumeRequest(BaseModel):
     note: str = Field(default="", max_length=1000)
+
+
+class RepoInput(BaseModel):
+    url: str = Field(pattern=r"^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._~/-]+$", max_length=300)
+    branch: str = Field(default="main", pattern=r"^[A-Za-z0-9._/-]{1,100}$")
+
+    @field_validator("branch")
+    @classmethod
+    def _no_dot_segments(cls, value: str) -> str:
+        if ".." in value or value.startswith(("/", "-")):
+            raise ValueError("invalid branch name")
+        return value
+
+
+class LinkInput(BaseModel):
+    url: str = Field(pattern=r"^https://[^\s<>\"']+$", max_length=500)
+    title: str = Field(default="", max_length=120)
+
+
+class StartRunRequest(BaseModel):
+    title: str = Field(min_length=3, max_length=120)
+    idea: str = Field(min_length=5, max_length=4000)
+    repos: list[RepoInput] = Field(min_length=1, max_length=5)
+    jira: list[JiraKey] = Field(default_factory=list, max_length=5)
+    links: list[LinkInput] = Field(default_factory=list, max_length=10)
+    client_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+
+class AttachmentUpload(BaseModel):
+    name: str = Field(min_length=1, max_length=200)
+    content_base64: str = Field(min_length=1, max_length=(MAX_ATTACHMENT_BYTES * 4) // 3 + 8)
+
+
+class DiscussionPost(BaseModel):
+    kind: str = Field(pattern="^(comment|suggestion)$")
+    text: str = Field(min_length=1, max_length=2000)
+
+
+class SuggestionDecision(BaseModel):
+    decision: str = Field(pattern="^(in_progress|approved|rejected)$")
+    note: str = Field(default="", max_length=1000)
+
+
+def _run_summary(run: dict[str, Any]) -> dict[str, Any]:
+    data = run.get("data") or {}
+    items = data.get("discussion", [])
+    inputs = data.get("inputs") or {}
+    return {
+        **{k: v for k, v in run.items() if k != "data"},
+        "pull_request_url": (data.get("pull_request") or {}).get("url"),
+        "jira": inputs.get("jira", []),
+        "attachments": len(inputs.get("files", [])),
+        "comments": len(items),
+        "open_suggestions": sum(1 for i in items if i.get("status") in ("proposed", "in_progress")),
+    }
 
 
 def _file_response(name: str, text: str, download: bool) -> Response:
@@ -205,9 +263,56 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def get_pipeline() -> dict[str, Any]:
         return pipeline.model_dump()
 
+    @app.get("/api/settings")
+    def ui_settings() -> dict[str, Any]:
+        return {"teams_channel_url": settings.teams_channel_url, "max_attachment_bytes": MAX_ATTACHMENT_BYTES}
+
     @app.get("/api/runs")
     def list_runs() -> list[dict[str, Any]]:
-        return [{k: v for k, v in r.items() if k != "data"} for r in store.list_runs()]
+        return [_run_summary(r) for r in store.list_runs()]
+
+    @app.post("/api/runs", status_code=201)
+    def start_run(body: StartRunRequest, request: Request) -> dict[str, Any]:
+        primary = body.repos[0]
+        inputs = {"repos": [r.model_dump() for r in body.repos], "jira": list(dict.fromkeys(body.jira)),
+                  "links": [link.model_dump() for link in body.links]}
+        run = engine.start_run(member_of(request), body.title, body.idea, primary.url, primary.branch,
+                               client_key=body.client_key, inputs=inputs)
+        return _run_summary(run)
+
+    @app.post("/api/runs/{run_id}/attachments", status_code=201)
+    def add_attachment(run_id: str, body: AttachmentUpload, request: Request) -> dict[str, Any]:
+        run_id = run_for(request, run_id)
+        try:
+            content = base64.b64decode(body.content_base64, validate=True)
+        except (binascii.Error, ValueError):
+            raise HarnessError("content_base64 is not valid base64.") from None
+        return engine.add_attachment(member_of(request), run_id, body.name, content,
+                                     lambda name, data: run_store.write_attachment(run_id, name, data))
+
+    @app.get("/api/runs/{run_id}/attachments/{filename}")
+    def get_attachment(run_id: str, filename: str, request: Request) -> Response:
+        run_id = run_for(request, run_id)
+        name = validate_filename(filename)
+        data = run_store.read_attachment(run_id, name)
+        if data is None:
+            raise NotFound(f"Attachment '{name}' not found.")
+        return Response(data, media_type="application/octet-stream", headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+            "Content-Security-Policy": "default-src 'none'; sandbox",
+            "Content-Disposition": f'attachment; filename="{name}"',
+        })
+
+    @app.post("/api/runs/{run_id}/discussion", status_code=201)
+    def post_discussion(run_id: str, body: DiscussionPost, request: Request) -> dict[str, Any]:
+        run_id = run_for(request, run_id)
+        return engine.post_discussion(member_of(request), run_id, body.kind, body.text)
+
+    @app.post("/api/runs/{run_id}/discussion/{item_id}/decision")
+    def decide_suggestion(run_id: str, item_id: int, body: SuggestionDecision, request: Request) -> dict[str, Any]:
+        run_id = run_for(request, run_id)
+        return engine.decide_suggestion(member_of(request), run_id, item_id, body.decision, body.note)
 
     @app.get("/api/runs/{run_id}")
     def get_run(run_id: str) -> dict[str, Any]:
@@ -291,6 +396,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     mcp_route = next(r for r in mcp_app.routes if isinstance(r, Route) and r.path == "/mcp")
     app.router.routes.append(mcp_route)
 
-    # Dashboard
-    app.mount("/", StaticFiles(directory=ROOT_DIR / "ui", html=True), name="ui")
+    # Dashboard: the Vite build in ui/dist (npm run build in ui/).
+    ui_dir = ROOT_DIR / "ui" / "dist"
+    if not ui_dir.is_dir():
+        log.warning("UI is not built: run 'npm ci && npm run build' in ui/. Serving the API only.")
+        return app
+    app.mount("/", StaticFiles(directory=ui_dir, html=True), name="ui")
     return app

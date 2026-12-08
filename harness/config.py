@@ -30,6 +30,7 @@ class Settings:
     llm_api_key: str | None = None
     llm_model: str = "gpt-4o-mini"
     teams_poll_seconds: int = 15
+    teams_channel_url: str | None = None
 
     @property
     def db_path(self) -> Path:
@@ -59,4 +60,9 @@ def load_settings() -> Settings:
         llm_api_key=os.getenv("BUILDROOM_LLM_API_KEY") or None,
         llm_model=os.getenv("BUILDROOM_LLM_MODEL") or "gpt-4o-mini",
         teams_poll_seconds=int(os.getenv("TEAMS_POLL_SECONDS") or 15),
+        teams_channel_url=_https_only(_clean_url(os.getenv("TEAMS_CHANNEL_URL"))),
     )
+
+
+def _https_only(value: str | None) -> str | None:
+    return value if value and value.startswith("https://") else None

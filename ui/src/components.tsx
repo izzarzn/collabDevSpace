@@ -1,0 +1,176 @@
+import {
+  Button, EmptyState, IconButton, Modal, ModalBody, ModalHeader, NotificationBanner, NotificationBannerBody,
+  Spinner, Tag, type TTagStatus,
+} from "@ceridianhcm/components";
+import { useId, useState, type ReactNode } from "react";
+import { api } from "./api";
+import type { RunStatus, SuggestionStatus } from "./types";
+
+export type Tone = "success" | "info" | "warning" | "error" | "neutral";
+
+/** Everest components need plain string ids; React's useId contains colons. */
+export function useEvrId(prefix: string): string {
+  return `${prefix}-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
+}
+
+const TAG_STATUS: Record<Tone, TTagStatus> = { success: "success", info: "info", warning: "warning", error: "error", neutral: "default" };
+
+const RUN_STATUS: Record<RunStatus, { label: string; tone: Tone }> = {
+  active: { label: "In progress", tone: "info" },
+  waiting_approval: { label: "Waiting approval", tone: "warning" },
+  escalated: { label: "Needs help", tone: "error" },
+  completed: { label: "Completed", tone: "success" },
+};
+
+const SUGGESTION_STATUS: Record<SuggestionStatus, { label: string; tone: Tone }> = {
+  proposed: { label: "Proposed", tone: "neutral" },
+  in_progress: { label: "In progress", tone: "info" },
+  approved: { label: "Approved", tone: "success" },
+  rejected: { label: "Rejected", tone: "error" },
+};
+
+export function Badge({ tone, label }: { tone: Tone; label: string }) {
+  return <Tag id={useEvrId("tag")} label={label} status={TAG_STATUS[tone]} />;
+}
+
+export const StatusBadge = ({ status }: { status: RunStatus }) => {
+  const s = RUN_STATUS[status] ?? { label: status, tone: "neutral" as Tone };
+  return <Badge tone={s.tone} label={s.label} />;
+};
+
+export const SuggestionBadge = ({ status }: { status: SuggestionStatus }) => (
+  <Badge tone={SUGGESTION_STATUS[status].tone} label={SUGGESTION_STATUS[status].label} />
+);
+
+/** Only https links from the server are rendered as links. */
+export const safeHref = (url: string | null | undefined) => (url && /^https:\/\//i.test(url) ? url : undefined);
+
+export function ExternalLink({ href, children, className }: { href: string | null | undefined; children: ReactNode; className?: string }) {
+  const safe = safeHref(href);
+  if (!safe) return <span className={className}>{children}</span>;
+  return <a className={`evrHyperlink ${className ?? ""}`} href={safe} target="_blank" rel="noopener noreferrer">{children}</a>;
+}
+
+export function TeamsLink({ url, label = "Open Teams channel" }: { url: string | null | undefined; label?: string }) {
+  const id = useEvrId("teams");
+  const safe = safeHref(url);
+  return (
+    <IconButton
+      id={id}
+      iconName="chatBubbles"
+      variant="tertiaryNeutral"
+      size="small"
+      ariaLabel={safe ? label : "Teams channel not configured (set TEAMS_CHANNEL_URL)"}
+      disabled={!safe}
+      onClick={() => safe && window.open(safe, "_blank", "noopener,noreferrer")}
+    />
+  );
+}
+
+export function CopyButton({ text, label }: { text: string; label: string }) {
+  const id = useEvrId("copy");
+  const [copied, setCopied] = useState(false);
+  return (
+    <Button
+      id={id}
+      size="small"
+      variant="secondaryNeutral"
+      startIcon={copied ? "check" : "copy"}
+      label={copied ? "Copied" : label}
+      onClick={async () => {
+        await navigator.clipboard.writeText(text);
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1500);
+      }}
+    />
+  );
+}
+
+export function InlineAlert({ tone, children, onDismiss }: { tone: "error" | "warning" | "info" | "success"; children: ReactNode; onDismiss?: () => void }) {
+  const id = useEvrId("alert");
+  return (
+    <NotificationBanner id={id} status={tone} onCloseButtonClick={onDismiss} textMap={{ closeButtonAriaLabel: "Dismiss" }}>
+      <NotificationBannerBody id={`${id}-body`}>{children}</NotificationBannerBody>
+    </NotificationBanner>
+  );
+}
+
+export function PageState({ loading, error, children }: { loading: boolean; error: unknown; children: ReactNode }) {
+  const id = useEvrId("loading");
+  if (loading) return <div className="br-page-state"><Spinner id={id} ariaLabel="Loading" size="md" /></div>;
+  if (error) return <InlineAlert tone="error">{error instanceof Error ? error.message : "Something went wrong."}</InlineAlert>;
+  return <>{children}</>;
+}
+
+export function Empty({ title, subtitle }: { title: string; subtitle?: string }) {
+  return <EmptyState id={useEvrId("empty")} size="sm" title={title} subtitle={subtitle} />;
+}
+
+export function formatDate(value: string | null | undefined): string {
+  if (!value) return "";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+export function timeAgo(value: string | null | undefined): string {
+  const seconds = value ? (Date.now() - new Date(value).getTime()) / 1000 : NaN;
+  if (!Number.isFinite(seconds)) return "";
+  if (seconds < 60) return "just now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m ago`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h ago`;
+  return `${Math.floor(seconds / 86400)}d ago`;
+}
+
+export function formatDuration(ms: number): string {
+  if (ms < 1000) return `${ms} ms`;
+  const s = ms / 1000;
+  if (s < 60) return `${s.toFixed(1)}s`;
+  const m = s / 60;
+  if (m < 60) return `${Math.round(m)}m`;
+  const h = m / 60;
+  return h < 24 ? `${h.toFixed(1)}h` : `${(h / 24).toFixed(1)}d`;
+}
+
+export function formatSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export function initials(name: string): string {
+  return name.split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((p) => p[0]?.toUpperCase()).join("") || "?";
+}
+
+/** A file row with preview (text only) and download, used for reports, artifacts and attachments. */
+export function FileRow({ name, url, meta, previewable = true, onPreview }: {
+  name: string; url: string; meta?: string; previewable?: boolean; onPreview: (name: string, url: string) => void;
+}) {
+  const id = useEvrId("file");
+  const [error, setError] = useState<string | null>(null);
+  return (
+    <li className="br-file-row">
+      <code className="br-file-row__name">{name}</code>
+      {meta && <span className="evrCaptionText">{meta}</span>}
+      <span className="br-file-row__actions">
+        {previewable && (
+          <Button id={`${id}-preview`} size="small" variant="tertiary" startIcon="view" label="Preview" onClick={() => onPreview(name, url)} />
+        )}
+        <Button id={`${id}-download`} size="small" variant="tertiary" startIcon="fileDownload" label="Download"
+          onClick={() => api.download(url, name).catch((e: Error) => setError(e.message))} />
+      </span>
+      {error && <span className="br-error-text">{error}</span>}
+    </li>
+  );
+}
+
+export function PreviewDialog({ preview, onClose }: { preview: { name: string; text: string } | null; onClose: () => void }) {
+  const id = useEvrId("preview");
+  return (
+    <Modal id={id} size="lg" open={Boolean(preview)} onClose={onClose} ariaLabelledBy={`${id}-header`}>
+      <ModalHeader id={`${id}-header`} title={preview?.name ?? ""} onCloseButtonClick={onClose} closeButtonAriaLabel="Close preview" />
+      <ModalBody id={`${id}-body`}>
+        <pre className="br-preview">{preview?.text}</pre>
+      </ModalBody>
+    </Modal>
+  );
+}

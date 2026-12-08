@@ -12,3 +12,6 @@ data/
 
 # Secrets
 .env
+
+# UI build output
+ui/dist/

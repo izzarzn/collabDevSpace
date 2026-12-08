@@ -1,0 +1,43 @@
+/* Everest brand fonts (shipped in @ceridianhcm/theme); the token stack is Clarika Geometric / Grotesque, then Noto Sans. */
+@font-face {
+  font-family: "Clarika Geometric";
+  font-weight: 400;
+  src: url("../../node_modules/@ceridianhcm/theme/dist/fonts/clarikageo-regular.ttf") format("truetype");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Clarika Geometric";
+  font-weight: 500;
+  src: url("../../node_modules/@ceridianhcm/theme/dist/fonts/clarikageo-medium.ttf") format("truetype");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Clarika Geometric";
+  font-weight: 600;
+  src: url("../../node_modules/@ceridianhcm/theme/dist/fonts/clarikageo-demibold.ttf") format("truetype");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Clarika Geometric";
+  font-weight: 700;
+  src: url("../../node_modules/@ceridianhcm/theme/dist/fonts/clarikageo-bold.ttf") format("truetype");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Clarika Grotesque";
+  font-weight: 400;
+  src: url("../../node_modules/@ceridianhcm/theme/dist/fonts/clarikagrot-regular.otf") format("opentype");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Clarika Grotesque";
+  font-weight: 600;
+  src: url("../../node_modules/@ceridianhcm/theme/dist/fonts/clarikagrot-demibold.otf") format("opentype");
+  font-display: swap;
+}
+@font-face {
+  font-family: "Clarika Grotesque";
+  font-weight: 700;
+  src: url("../../node_modules/@ceridianhcm/theme/dist/fonts/clarikagrot-bold.otf") format("opentype");
+  font-display: swap;
+}
