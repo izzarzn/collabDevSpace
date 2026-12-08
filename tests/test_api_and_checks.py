@@ -260,7 +260,7 @@ def test_metrics_endpoint_requires_a_token_and_reports_gauges(client):
     body = res.json()
     assert set(body) == {"counters", "timers", "gauges"}
     assert set(body["gauges"]) == {"stream_subscribers", "projector_tracked_runs", "event_cache_runs",
-                                   "event_cache_events"}
+                                   "event_cache_events", "context_reuse_rate"}
     assert not [name for name in body["counters"] if "br-" in name]  # no run ids as labels
 
 

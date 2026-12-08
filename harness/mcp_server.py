@@ -6,6 +6,7 @@ import asyncio
 import functools
 import inspect
 import json
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any, Literal
@@ -15,13 +16,18 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, Field
 
+from .cache import JsonCache
 from .checks import Capture, run_checks
 from .config import Settings
-from .policy import HarnessError, Member
+from .graph_context import (GraphClient, GraphError, GraphStale, SourceCheck, StdioGraphClient, graph_db, idea_key,
+                            retrieve, root_cause)
+from .policy import HarnessError, Member, mask_secrets
 from .repo import detect_profile, sync_workspace, validate_repo_url
 from .run_store import RunStore
 from .scope import AcceptanceCriterion, Analysis, Question, Task
 from .workflow import Engine, versions
+
+log = logging.getLogger("buildroom.mcp")
 
 INSTRUCTIONS = """Build Room harness. Every feature build is a run that moves through fixed stages.
 Always call get_run first and follow its next_step. Only call the tools in policy.allowed_tools:
@@ -40,6 +46,11 @@ class ReviewChecklist(BaseModel):
     conventions_followed: bool = Field(description="Code follows the repo's conventions and structure")
     security_ok: bool = Field(description="No OWASP Top 10 issues: input validation, injection, authz, XSS, etc.")
     no_secrets: bool = Field(description="No credentials, tokens or real personal data in the change")
+
+
+class ContextFile(BaseModel):
+    path: str = Field(max_length=300, description="Repo-relative path, e.g. src/app.js")
+    why: str = Field("", max_length=200, description="Why it matters for the idea (one short phrase)")
 
 
 def _member(ctx: Context) -> Member:
@@ -83,10 +94,15 @@ class _ToolRegistry:
         return lambda fn: self.server.tool()(_readable_errors(fn))
 
 
-def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = None) -> MCPServer:
+def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = None,
+               graph_client: GraphClient | None = None) -> MCPServer:
     server = MCPServer(name="buildroom", title="Build Room", instructions=INSTRUCTIONS, version="0.1.0")
     mcp = _ToolRegistry(server)
     locks: dict[str, asyncio.Lock] = {}
+    # Confirmed feature contexts by (repo, base commit, idea): a rerun of the same idea skips the graph and search.
+    feature_cache = JsonCache(settings.cache_dir, "feature_context")
+    graph = graph_client or (StdioGraphClient(settings.kg_command) if settings.kg_command else None)
+    graph_locks: dict[str, asyncio.Lock] = {}  # one graph database per repo, one writer at a time
 
     def owned_run(member: Member, run_id: str) -> dict[str, Any]:
         run = engine.store.get_run(run_id)
@@ -169,6 +185,89 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
         with policy(member, run_id, "save_conventions"):
             engine.save_conventions(member, run_id, summary)
             return tracked(run_id, {"next_step": engine.agent_view(run_id, "status")["next_step"]})
+
+    async def lookup_graph(run: dict[str, Any], base_sha: str) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        """Ask the Knowledge Graph; any failure becomes a status with a safe reason so the scout can fall back."""
+        if graph is None:
+            return None, {"status": "disabled", "reason": "no Knowledge Graph is configured (BUILDROOM_KG_COMMAND)"}
+        db = graph_db(settings.cache_dir, run["repo_url"])
+        timeout = settings.kg_timeout_seconds
+        try:
+            async with graph_locks.setdefault(str(db), asyncio.Lock()):
+                with anyio.fail_after(timeout):
+                    return await retrieve(graph, settings.workspaces_dir / run["id"], db, base_sha, run["idea"])
+        except Exception as group:  # noqa: BLE001 - the graph is optional; never fail the stage because of it
+            e = root_cause(group)
+        if isinstance(e, GraphStale):
+            return None, {"status": "stale", "reason": str(e)}
+        if isinstance(e, TimeoutError):
+            return None, {"status": "unavailable", "reason": f"the graph did not answer within {timeout}s"}
+        if isinstance(e, GraphError):
+            return None, {"status": "unavailable", "reason": mask_secrets(str(e), settings.secret_values())}
+        log.warning("Knowledge Graph lookup for %s failed: %s", run["id"], type(e).__name__)
+        return None, {"status": "unavailable", "reason": f"the graph server failed ({type(e).__name__})"}
+
+    @mcp.tool()
+    async def retrieve_feature_context(run_id: str, ctx: Context) -> dict[str, Any]:
+        """Ask the Repository Knowledge Graph which files, classes, functions, endpoints, dependencies, callers
+        and tests relate to the idea, checked against the source at the scanned commit. Call it after scan_repo
+        and before reading source files. Open only the returned line ranges to confirm them, then call
+        save_feature_context. If graph.status is not ok/cache/reused, find the files with search as before."""
+        member = _member(ctx)
+        owned_run(member, run_id)
+        with policy(member, run_id, "retrieve_feature_context"):
+            run = engine.feature_context_run(run_id)
+            base_sha = run["data"]["repo_profile"]["base_sha"]
+            earlier = run["data"].get("feature_context_candidate") or {}
+            cached = feature_cache.get(run["repo_url"], base_sha, idea_key(run["idea"]))
+            if earlier.get("base_sha") == base_sha and earlier.get("context"):
+                # Asked again in the same run (retry, resume): never query or scan twice.
+                context, info = earlier["context"], {**earlier["graph"], "status": "reused"}
+            elif cached and cached.get("files"):
+                # The same idea on the same commit was confirmed by an earlier run.
+                context = {k: cached[k] for k in ("files", "tests", "endpoints", "links") if k in cached}
+                info = {"status": "cache", "reused_from": cached.get("run_id") or "cache",
+                        "files_discovered": len(context["files"]), "files_verified": len(context["files"])}
+            else:
+                context, info = await lookup_graph(run, base_sha)
+            engine.record_feature_candidate(member, run_id, context, info)
+            graph_info = {k: info[k] for k in ("status", "reason", "latency_ms", "reused_from") if k in info}
+            if context:
+                next_step = ("Open only these files at the given line ranges and confirm them: the source is the "
+                             "truth, the graph is a hint. Then call save_feature_context with relevant_files (what "
+                             "matters for the idea, plus anything you found by search) and inspected_files (every "
+                             "file you opened).")
+            else:
+                next_step = (f"Knowledge Graph not used ({graph_info.get('reason', info['status'])}). Find the "
+                             "area with search as before (2-3 source files, 1-2 test files), then call "
+                             "save_feature_context with what you found.")
+            return tracked(run_id, {"graph": graph_info, "feature_context": context, "next_step": next_step})
+
+    @mcp.tool()
+    def save_feature_context(run_id: str, relevant_files: list[ContextFile], inspected_files: list[str],
+                             ctx: Context, notes: str = "") -> dict[str, Any]:
+        """Record the confirmed feature context that the Scoper, Planner and Builder reuse instead of searching
+        the repo again. relevant_files: 1-15 files that matter for the idea (from retrieve_feature_context and/or
+        your own search), each with a short why. inspected_files: every file you actually opened. Paths are
+        repo-relative and must exist at the scanned commit."""
+        member = _member(ctx)
+        run = owned_run(member, run_id)
+        with policy(member, run_id, "save_feature_context"):
+            check = SourceCheck(settings.workspaces_dir / run_id)
+            paths = [f.path for f in relevant_files] + list(inspected_files)
+            missing = [p for p in paths if check.path(p) is None]
+            if missing:
+                raise HarnessError("These paths are not files in the repo at the scanned commit: "
+                                   f"{', '.join(repr(p[:120]) for p in missing[:5])}. Use repo-relative paths.")
+            relevant = [{"path": check.path(f.path), "why": mask_secrets(f.why, settings.secret_values())}
+                        for f in relevant_files]
+            inspected = [check.path(p) for p in inspected_files]
+            context = engine.save_feature_context(member, run_id, relevant, inspected,
+                                                  mask_secrets(notes, settings.secret_values()))
+            feature_cache.put({**{k: v for k, v in context.items() if k != "metrics"}, "run_id": run_id},
+                              run["repo_url"], context["base_sha"], idea_key(run["idea"]))
+            return tracked(run_id, {"source": context["source"], "files": len(context["files"]),
+                                    "next_step": engine.agent_view(run_id, "status")["next_step"]})
 
     @mcp.tool()
     def assess_scope(run_id: str, checklist: dict[str, bool], ctx: Context,

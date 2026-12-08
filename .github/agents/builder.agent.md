@@ -16,7 +16,8 @@ on `<feature_dir>/tasks.md` (see copilot-instructions for how), with the Build R
    - `log_progress` "Working on T<n>: <title>"
    - write or update the test for the task's acceptance criteria first
    - write the smallest code change that makes it pass, following the conventions and the constitution
-   - open only the files the task names; use search to find symbols instead of reading whole files
+   - open only the files the task names; use `feature_context` line ranges and related tests from `get_run`,
+     then search to find symbols instead of reading whole files
    - run only the related tests locally (quiet output) if the toolchain is available
    - mark the task `[X]` in tasks.md and commit: `[<run-id>] T<n>: <title>`
    - **Everest trigger:** before using or changing an Everest component, read that component's docs.

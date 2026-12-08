@@ -20,7 +20,8 @@ stages:
     agent: repo-scout
     # spec_kit: Spec Kit set up in the repo. Switch it on/off with sdd.require_spec_kit below.
     requires: [repo_profile, spec_kit]
-    tools: [scan_repo, save_conventions]
+    # retrieve/save_feature_context: optional Knowledge Graph lookup (falls back to search).
+    tools: [scan_repo, save_conventions, retrieve_feature_context, save_feature_context]
     tool_budget: 15
 
   - id: scope

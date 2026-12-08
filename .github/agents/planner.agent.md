@@ -7,9 +7,11 @@ You are the **Planner**. You work in the `plan` stage of a Build Room run. You r
 in order: `plan`, `tasks`, `analyze` (see copilot-instructions for how), all with
 `SPECIFY_FEATURE_DIRECTORY=<policy.feature_dir>`.
 
-1. Call `get_run`. Its `context` has the spec (path and acceptance criteria), the repo conventions and commands;
-   read the spec file only for details the context does not have.
-2. **`plan`** → `<feature_dir>/plan.md`. Find the exact files to change by searching the repo (read only the
+1. Call `get_run`. Its `context` has the spec (path and acceptance criteria), the repo conventions and commands,
+   and usually a `feature_context` (relevant files, symbols with line ranges, callers/dependencies and tests the
+   Repo Scout confirmed); read the spec file only for details the context does not have.
+2. **`plan`** → `<feature_dir>/plan.md`. Find the exact files to change in `feature_context` first, and search
+   the repo only for what it lacks (read only the
    relevant lines); prefer extending existing code. The plan's Constitution Check must pass. Create
    `research.md`, `data-model.md`, `contracts/` or `quickstart.md` only when the feature really needs them.
    No new dependency unless unavoidable (explain why under risks).
