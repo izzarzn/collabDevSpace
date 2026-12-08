@@ -1,3 +1,12 @@
+# syntax=docker/dockerfile:1
+FROM node:22-slim AS ui
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+# Everest packages come from Dayforce Artifactory: docker build --secret id=npmrc,src=%USERPROFILE%\.npmrc .
+RUN --mount=type=secret,id=npmrc,target=/root/.npmrc npm ci --no-audit --no-fund
+COPY ui ./
+RUN npm run build
+
 FROM python:3.12-slim
 
 # git for cloning target repos; Node.js for JavaScript/TypeScript target repos; gitleaks for the secret scan.
@@ -13,7 +22,7 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --no-install-project
 COPY harness ./harness
-COPY ui ./ui
+COPY --from=ui /ui/dist ./ui/dist
 COPY pipeline.yaml ./
 RUN uv sync --frozen --no-dev
 

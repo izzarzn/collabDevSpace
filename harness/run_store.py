@@ -442,6 +442,23 @@ class RunStore:
         data = _read_bytes(self.artifact_path(run_id, filename))
         return None if data is None else data.decode("utf-8", errors="replace")
 
+    def write_attachment(self, run_id: str, filename: str, content: bytes) -> None:
+        """User uploads live in raw/attachments; the engine has already validated and masked them."""
+        base = self._dir(run_id, "raw", "attachments")
+        path = _inside(base, validate_filename(filename))
+        tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, FILE_MODE)
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(content)
+            _replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
+    def read_attachment(self, run_id: str, filename: str) -> bytes | None:
+        return _read_bytes(_inside(self.run_dir(run_id) / "raw" / "attachments", validate_filename(filename)))
+
     def read_synthesis_cache(self, run_id: str) -> dict[str, Any] | None:
         try:
             text = self.read_artifact(run_id, SYNTHESIS_CACHE)

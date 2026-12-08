@@ -7,9 +7,20 @@ import pytest
 from harness.config import ROOT_DIR, Settings
 from harness.notify import Notifier
 from harness.pipeline import load_pipeline
-from harness.policy import Member
+from harness.policy import Member, hash_token
 from harness.store import Store
 from harness.workflow import Engine
+
+
+def _seed(store: Store, name: str, role: str) -> None:
+    """Member with agent token bra_<name> and a signed-in web session brh_<name>."""
+    store.upsert_member(name, role, hash_token(f"bra_{name}"), f"{name}@example.com")
+    store.create_session(hash_token(f"brh_{name}"), name, "9999-12-31T00:00:00.000+00:00")
+
+
+@pytest.fixture
+def seed_member():
+    return _seed
 
 
 @pytest.fixture

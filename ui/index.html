@@ -1,87 +1,13 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Build Room</title>
-  <link rel="stylesheet" href="styles.css">
-</head>
-<body>
-  <header>
-    <div class="brand">Build Room</div>
-    <div id="who"></div>
-  </header>
-
-  <section id="login" class="card hidden">
-    <h2>Sign in</h2>
-    <p>Paste your web dashboard token (from <code>buildroom add-member</code>).</p>
-    <form id="login-form">
-      <input id="token" type="password" autocomplete="off" placeholder="brh_..." required>
-      <button type="submit">Sign in</button>
-    </form>
-    <p id="login-error" class="error"></p>
-  </section>
-
-  <main id="app" class="hidden">
-    <aside>
-      <h3>Builds</h3>
-      <ul id="runs"></ul>
-    </aside>
-    <section id="detail">
-      <p class="muted">Select a build. New builds are started from VS Code with the Conductor agent.</p>
-    </section>
-  </main>
-
-  <template id="run-template">
-    <div class="run-head">
-      <h2 data-f="title"></h2>
-      <span class="badge" data-f="status"></span>
-    </div>
-    <p class="muted"><span data-f="owner"></span> &middot; <code data-f="branch"></code> &middot; <span data-f="repo"></span></p>
-    <p data-f="idea" class="idea"></p>
-    <ol class="stepper" data-f="stages"></ol>
-    <div class="card next"><strong>Next step:</strong> <span data-f="next"></span></div>
-    <div class="card">
-      <h3>Progress</h3>
-      <div class="accordion" data-f="steps"><p class="muted">Waiting for the first projection...</p></div>
-    </div>
-    <div class="card">
-      <h3>Reports and artifacts</h3>
-      <ul class="docs" data-f="docs"></ul>
-      <div class="preview hidden" data-f="preview">
-        <div class="row preview-head">
-          <strong data-f="preview-name"></strong>
-          <button class="secondary" data-f="preview-close">Close</button>
-        </div>
-        <pre data-f="preview-text"></pre>
-      </div>
-    </div>
-    <div class="card approval hidden" data-f="approval">
-      <h3>Approval needed: <span data-f="gate"></span></h3>
-      <div data-f="artifacts"></div>
-      <textarea data-f="comment" maxlength="2000" placeholder="Comment (required to reject)"></textarea>
-      <div class="row">
-        <button data-f="approve">Approve</button>
-        <button data-f="reject" class="secondary">Reject</button>
-      </div>
-      <p class="muted" data-f="approval-note"></p>
-    </div>
-    <div class="card escalated hidden" data-f="escalated">
-      <h3>This build needs help</h3>
-      <p data-f="escalation-reason"></p>
-      <button data-f="resume">Resume build</button>
-    </div>
-    <div class="card" data-f="change-card">
-      <h3>Request a change</h3>
-      <textarea data-f="change" maxlength="2000" placeholder="What should change? The build goes back to the spec stage."></textarea>
-      <button data-f="send-change" class="secondary">Send change request</button>
-    </div>
-    <div class="card">
-      <h3>Activity</h3>
-      <ul class="timeline" data-f="events"></ul>
-    </div>
-  </template>
-
-  <script src="app.js"></script>
-</body>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="referrer" content="no-referrer" />
+    <title>Build Room | Dayforce</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
 </html>

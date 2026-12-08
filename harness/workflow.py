@@ -12,7 +12,7 @@ from .checks import compact_event
 from .config import Settings
 from .notify import Notifier
 from .pipeline import Pipeline, StageDef
-from .policy import HarnessError, Member, PermissionDenied
+from .policy import HarnessError, Member, PermissionDenied, mask_secrets
 from .scope import (AcceptanceCriterion, Analysis, Question, Task, assess_scope, validate_plan, validate_repo_path,
                     validate_spec)
 from .store import Store, now
@@ -23,10 +23,10 @@ DETAILS = ("status", "stage", "full")
 
 # What each stage's agent needs from the run. Everything else stays out of the agent's context.
 STAGE_CONTEXT: dict[str, tuple[str, ...]] = {
-    "intake": ("idea",),
+    "intake": ("idea", "inputs"),
     "repo_scan": ("idea",),
-    "scope": ("idea", "stack", "conventions", "scope"),
-    "spec": ("idea", "conventions", "scope", "spec", "change_requests"),
+    "scope": ("idea", "inputs", "stack", "conventions", "scope"),
+    "spec": ("idea", "inputs", "conventions", "scope", "spec", "change_requests"),
     "plan": ("conventions", "commands", "spec", "plan"),
     "build": ("conventions", "commands", "spec", "plan"),
     "quality": ("commands", "checks"),
@@ -34,6 +34,16 @@ STAGE_CONTEXT: dict[str, tuple[str, ...]] = {
     "pull_request": ("spec", "plan", "scope", "checks", "pull_request"),
 }
 VERSIONED = ("spec", "plan", "checks", "review")
+DISCUSSION_KINDS = ("comment", "suggestion")
+SUGGESTION_DECISIONS = ("in_progress", "approved", "rejected")
+MAX_DISCUSSION_ITEMS = 500
+MAX_ATTACHMENTS = 10
+MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024
+EXCERPT_CHARS = 2000
+TEXT_TYPES = {".md", ".txt", ".json", ".csv", ".yaml", ".yml", ".log", ".feature"}
+# Binary types are accepted only when their leading bytes match the extension.
+BINARY_TYPES = {".pdf": (b"%PDF-",), ".docx": (b"PK\x03\x04",), ".xlsx": (b"PK\x03\x04",),
+                ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",)}
 _REQUIREMENT_KIND = {"spec": "spec", "plan": "plan", "checks_passed": "checks", "review_passed": "review"}
 
 
@@ -321,6 +331,7 @@ class Engine:
             "spec": lambda: data.get("spec"),
             "plan": lambda: data.get("plan"),
             "change_requests": lambda: [c["text"] for c in data.get("change_requests", []) if c["status"] == "open"],
+            "inputs": lambda: data.get("inputs"),
             "checks": lambda: {k: checks.get(k) for k in ("sha", "passed", "summary", "failed_attempts")}
             if checks else None,
             "pull_request": lambda: data.get("pull_request"),
@@ -383,7 +394,7 @@ class Engine:
 
     # ----------------------------------------------------------- lifecycle
     def start_run(self, member: Member, title: str, idea: str, repo_url: str, base_branch: str = "main",
-                  client_key: str | None = None) -> dict[str, Any]:
+                  client_key: str | None = None, inputs: dict[str, Any] | None = None) -> dict[str, Any]:
         self._require(member, "start_run", "start a build")
         title, idea = title.strip(), idea.strip()
         if not (3 <= len(title) <= 120) or not (5 <= len(idea) <= 4000):
@@ -401,9 +412,12 @@ class Engine:
                 "branch": f"buildroom/{run_id}-{_slug(title)}", "owner": member.name, "status": ACTIVE,
                 "current_stage": self.pipeline.stages[0].id, "data": {"stage_entered_at": now()},
             }
+            if inputs:
+                run["data"]["inputs"] = {**inputs, "files": []}
             self.store.insert_run(conn, run)
             self._event(conn, run, "run_started", member, {"title": title, "idea": idea, "repo_url": repo_url,
-                                                           "branch": run["branch"]},
+                                                           "branch": run["branch"],
+                                                           **({"inputs": inputs} if inputs else {})},
                         key=f"start:{member.name}:{client_key}" if client_key else None)
             return run
 
@@ -536,23 +550,123 @@ class Engine:
         text = text.strip()
         if not (5 <= len(text) <= 2000):
             raise HarnessError("Describe the change in 5-2000 characters.")
-        notifications: list[dict] = []
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            change = self._apply_change(conn, run, member, text)
+            self.store.update_run(conn, run)
+        return {"status": run["status"], "current_stage": run["current_stage"], "change_id": change["id"]}
+
+    def _apply_change(self, conn, run: dict[str, Any], member: Member, text: str) -> dict[str, Any]:
+        """Record a change request and send the run back to the change-request stage (spec, then a new plan)."""
+        if run["status"] == COMPLETED:
+            raise HarnessError("The run is finished. Start a new build for further changes.")
+        pending = self.store.pending_approval(run["id"], conn)
+        if pending:
+            self.store.decide_approval(conn, pending["id"], "cancelled", member.name, "Superseded by a change request")
+        change = {"id": len(run["data"].get("change_requests", [])) + 1, "text": text, "by": member.name,
+                  "status": "open", "at": now()}
+        run["data"].setdefault("change_requests", []).append(change)
+        event, _ = self._event(conn, run, "change_requested", member, {"change_id": change["id"], "text": text})
+        target = self.pipeline.change_request_stage
+        self._invalidate_from(conn, run, target, f"change_requested#{event['id']}")
+        self._enter_stage(conn, run, self.pipeline.stage(target), member, [])
+        return change
+
+    # ---------------------------------------------------------- discussion
+    def _require_owner(self, member: Member, run_id: str, action: str) -> dict[str, Any]:
+        run = self.store.get_run(run_id)
+        if not run:
+            raise HarnessError(f"Unknown run '{run_id}'.")
+        if member.kind != "human" or member.name != run["owner"]:
+            self._deny(member, action, f"Only the build owner ({run['owner']}) can {action}.", run_id)
+        return run
+
+    def post_discussion(self, member: Member, run_id: str, kind: str, text: str) -> dict[str, Any]:
+        self._require(member, "comment", "join the discussion", run_id)
+        text = text.strip()
+        if kind not in DISCUSSION_KINDS:
+            raise HarnessError(f"kind must be one of {', '.join(DISCUSSION_KINDS)}.")
+        if not (1 <= len(text) <= 2000):
+            raise HarnessError("Write 1-2000 characters.")
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            if kind == "suggestion" and run["status"] == COMPLETED:
+                raise HarnessError("The run is finished. Start a new build for further changes.")
+            items = run["data"].setdefault("discussion", [])
+            if len(items) >= MAX_DISCUSSION_ITEMS:
+                raise HarnessError("This discussion is full. Start a new build for further changes.")
+            item = {"id": len(items) + 1, "kind": kind, "text": text, "by": member.name, "at": now()}
+            if kind == "suggestion":
+                item["status"] = "proposed"
+            items.append(item)
+            self._event(conn, run, "discussion_posted", member, {"item_id": item["id"], "kind": kind, "text": text})
+            self.store.update_run(conn, run)
+        return item
+
+    def decide_suggestion(self, member: Member, run_id: str, item_id: int, decision: str,
+                          note: str = "") -> dict[str, Any]:
+        """The owner marks a suggestion in progress, approves it (the plan is rebuilt) or rejects it."""
+        if decision not in SUGGESTION_DECISIONS:
+            raise HarnessError(f"decision must be one of {', '.join(SUGGESTION_DECISIONS)}.")
+        self._require_owner(member, run_id, "decide suggestions")
+        note = note.strip()[:1000]
+        if decision == "rejected" and not note:
+            raise HarnessError("Say why the suggestion is rejected.")
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            item = next((i for i in run["data"].get("discussion", []) if i["id"] == item_id), None)
+            if not item or item["kind"] != "suggestion":
+                raise HarnessError(f"No suggestion #{item_id} in this build.")
+            if item["status"] in ("approved", "rejected"):
+                raise HarnessError(f"Suggestion #{item_id} is already {item['status']}.")
+            item.update(status=decision, decided_by=member.name, decided_at=now(), note=note or None)
+            self._event(conn, run, "suggestion_decided", member, {"item_id": item_id, "decision": decision,
+                                                                    "text": item["text"], "note": note or None})
+            if decision == "approved":
+                change = self._apply_change(conn, run, member, f"Suggestion #{item_id} from {item['by']}: {item['text']}")
+                item["change_id"] = change["id"]
+            self.store.update_run(conn, run)
+        return {"item": item, "status": run["status"], "current_stage": run["current_stage"]}
+
+    # --------------------------------------------------------- attachments
+    def add_attachment(self, member: Member, run_id: str, filename: str, content: bytes,
+                       write: Any) -> dict[str, Any]:
+        """Validate an upload, store it with write(stored_name, bytes) and record it in the run's inputs."""
+        self._require_owner(member, run_id, "attach files")
+        base = re.sub(r"[^A-Za-z0-9._-]+", "-", filename.replace("\\", "/").rsplit("/", 1)[-1]).strip(".-")[:80]
+        suffix = base[base.rfind("."):].lower() if "." in base else ""
+        if suffix not in TEXT_TYPES and suffix not in BINARY_TYPES:
+            allowed = ", ".join(sorted(TEXT_TYPES | BINARY_TYPES.keys()))
+            raise HarnessError(f"File type '{suffix or 'none'}' is not allowed. Use one of: {allowed}.")
+        if not content or len(content) > MAX_ATTACHMENT_BYTES:
+            raise HarnessError(f"Files must be 1 byte to {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MB.")
+        excerpt = None
+        if suffix in TEXT_TYPES:
+            try:
+                text = content.decode("utf-8")
+            except UnicodeDecodeError:
+                raise HarnessError(f"'{base}' is not UTF-8 text.") from None
+            text = mask_secrets(text, self.settings.secret_values())
+            content = text.encode("utf-8")
+            excerpt = text[:EXCERPT_CHARS]
+        elif not content.startswith(BINARY_TYPES[suffix]):
+            raise HarnessError(f"'{base}' does not look like a {suffix} file.")
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             if run["status"] == COMPLETED:
-                raise HarnessError("The run is finished. Start a new build for further changes.")
-            pending = self.store.pending_approval(run_id, conn)
-            if pending:
-                self.store.decide_approval(conn, pending["id"], "cancelled", member.name, "Superseded by a change request")
-            change = {"id": len(run["data"].get("change_requests", [])) + 1, "text": text, "by": member.name,
-                      "status": "open", "at": now()}
-            run["data"].setdefault("change_requests", []).append(change)
-            event, _ = self._event(conn, run, "change_requested", member, {"change_id": change["id"], "text": text})
-            target = self.pipeline.change_request_stage
-            self._invalidate_from(conn, run, target, f"change_requested#{event['id']}")
-            self._enter_stage(conn, run, self.pipeline.stage(target), member, notifications)
+                raise HarnessError("The run is finished.")
+            inputs = run["data"].setdefault("inputs", {"repos": [], "jira": [], "links": [], "files": []})
+            files = inputs.setdefault("files", [])
+            if len(files) >= MAX_ATTACHMENTS:
+                raise HarnessError(f"A build can have at most {MAX_ATTACHMENTS} files.")
+            stored = f"{len(files) + 1:02d}-{base}"
+            write(stored, content)
+            meta = {"name": stored, "original": filename[:200], "size": len(content), "type": suffix.lstrip("."),
+                    "by": member.name, "at": now()}
+            files.append({**meta, **({"excerpt": excerpt} if excerpt else {})})
+            self._event(conn, run, "attachment_added", member, meta)
             self.store.update_run(conn, run)
-        return {"status": run["status"], "current_stage": run["current_stage"], "change_id": change["id"]}
+        return meta
 
     def escalate(self, actor: Member | str, run_id: str, reason: str) -> None:
         with self.store.tx() as conn:
