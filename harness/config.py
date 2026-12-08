@@ -3,10 +3,20 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+
+
+def _clean_url(value: str | None) -> str | None:
+    """Pasting from chat tools often turns a URL into a markdown link: [text](https://...)."""
+    if not value:
+        return None
+    value = value.strip().strip("'\"")
+    link = re.search(r"\]\((https://[^)\s]+)\)", value)
+    return link.group(1) if link else value
 
 
 @dataclass(frozen=True)
@@ -19,6 +29,7 @@ class Settings:
     llm_url: str | None = None
     llm_api_key: str | None = None
     llm_model: str = "gpt-4o-mini"
+    teams_poll_seconds: int = 15
 
     @property
     def db_path(self) -> Path:
@@ -42,9 +53,10 @@ def load_settings() -> Settings:
         data_dir=Path(os.getenv("BUILDROOM_DATA_DIR", ROOT_DIR / "data")).resolve(),
         pipeline_file=Path(os.getenv("BUILDROOM_PIPELINE", ROOT_DIR / "pipeline.yaml")).resolve(),
         public_url=os.getenv("BUILDROOM_PUBLIC_URL", "http://localhost:8080").rstrip("/"),
-        teams_webhook_url=os.getenv("TEAMS_WEBHOOK_URL") or None,
+        teams_webhook_url=_clean_url(os.getenv("TEAMS_WEBHOOK_URL")),
         git_token=os.getenv("GITHUB_TOKEN") or None,
         llm_url=os.getenv("BUILDROOM_LLM_URL") or None,
         llm_api_key=os.getenv("BUILDROOM_LLM_API_KEY") or None,
         llm_model=os.getenv("BUILDROOM_LLM_MODEL") or "gpt-4o-mini",
+        teams_poll_seconds=int(os.getenv("TEAMS_POLL_SECONDS") or 15),
     )

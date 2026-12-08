@@ -249,7 +249,10 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
                     sync_workspace, run["repo_url"], dest, run["branch"], settings.git_token,
                     commit_sha.strip().lower()
                 )
-                profile = run["data"]["repo_profile"]
+                # Re-detect so scripts added during the build (e.g. a new "build" script) are picked up.
+                fresh = await anyio.to_thread.run_sync(detect_profile, dest)
+                profile = {**run["data"]["repo_profile"],
+                           **{k: fresh[k] for k in ("install", "lockfile", "commands")}}
                 capture = Capture(
                     run_store, run_id, len(versions(run["data"], "checks")) + 1,
                     profile.get("base_sha") or f"origin/{run['base_branch']}", sha,

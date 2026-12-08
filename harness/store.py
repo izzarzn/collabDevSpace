@@ -156,6 +156,17 @@ class Store:
     def has_event(self, idempotency_key: str) -> bool:
         return bool(self._query("SELECT 1 FROM events WHERE idempotency_key = ?", (idempotency_key,)))
 
+    def find_events(self, type: str, run_id: str | None = None) -> list[dict[str, Any]]:
+        if run_id:
+            rows = self._query("SELECT * FROM events WHERE type = ? AND run_id = ? ORDER BY id", (type, run_id))
+        else:
+            rows = self._query("SELECT * FROM events WHERE type = ? ORDER BY id", (type,))
+        return [_event(r) for r in rows]
+
+    def last_event_id(self, type_prefix: str = "") -> int:
+        rows = self._query("SELECT MAX(id) FROM events WHERE type LIKE ?", (f"{type_prefix}%",))
+        return int(rows[0][0] or 0)
+
     def events_after(self, after_id: int, run_id: str | None = None, limit: int = 500) -> list[dict[str, Any]]:
         if run_id:
             rows = self._query(

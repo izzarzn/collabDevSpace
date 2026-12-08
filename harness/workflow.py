@@ -483,7 +483,8 @@ class Engine:
         run = self.store.get_run(approval["run_id"])
         stage = self.pipeline.stage(approval["stage"])
         self._require(member, stage.permission, f"approve '{stage.title}'", run["id"])
-        if member.name == run["owner"]:
+        self_approval = member.name == run["owner"]
+        if self_approval and not self.pipeline.allow_self_approval:
             self._deny(member, f"approve '{stage.title}'", "You started this build, so you cannot approve it.", run["id"])
         if decision == "reject" and not (comment or "").strip():
             raise HarnessError("A rejection needs a comment explaining what to change.")
@@ -496,7 +497,7 @@ class Engine:
             status = "approved" if decision == "approve" else "rejected"
             self.store.decide_approval(conn, approval_id, status, member.name, comment)
             event, _ = self._event(conn, run, f"approval_{status}", member, {"approval_id": approval_id,
-                                                                             "gate": stage.title, "comment": comment})
+                                                                             "gate": stage.title, "comment": comment, "self_approval": self_approval})
             if status == "approved":
                 self._enter_stage(conn, run, self.pipeline.next_stage(stage.id), member, notifications)
             else:
@@ -571,8 +572,6 @@ class Engine:
             if run["status"] != ESCALATED:
                 raise HarnessError("Only escalated runs can be resumed.")
             run["status"] = ACTIVE
-            if "checks" in run["data"]:
-                run["data"]["checks"]["failed_attempts"] = 0
             usage = run["data"].get("usage", {}).get(run["current_stage"])
             if usage:  # a human resumed the run: new budget and error allowance for this stage
                 usage.update(calls=0, errors=0)

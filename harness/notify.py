@@ -33,10 +33,6 @@ class Notifier:
             return
         link = f"{self.public_url}/#/runs/{run_id}"
         if not self.webhook_url:
-            self.store.log_event(
-                type="notification_skipped", run_id=run_id, actor="system", actor_kind="system",
-                payload={"title": title, "reason": "TEAMS_WEBHOOK_URL not set"}, idempotency_key=f"notify:{key}",
-            )
             return
         card = {
             "type": "message",
