@@ -289,6 +289,17 @@ class Store:
             if password_hash is not None:
                 conn.execute("DELETE FROM sessions WHERE member = ?", (name,))
 
+    def create_member(self, name: str, role: str, email: str, password_hash: str, agent_token_hash: str) -> bool:
+        """False when the name or email is already taken."""
+        try:
+            with self.tx() as conn:
+                conn.execute(
+                    "INSERT INTO members (name, role, email, password_hash, agent_token_hash, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)", (name, role, email, password_hash, agent_token_hash, now()))
+        except sqlite3.IntegrityError:
+            return False
+        return True
+
     def set_password(self, name: str, password_hash: str) -> bool:
         """Also signs the member out everywhere."""
         with self.tx() as conn:

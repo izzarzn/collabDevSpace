@@ -31,6 +31,8 @@ class Settings:
     llm_model: str = "gpt-4o-mini"
     teams_poll_seconds: int = 15
     teams_channel_url: str | None = None
+    signup_role: str = "builder"
+    signup_domains: tuple[str, ...] = ()  # empty: any email domain may sign up
 
     @property
     def db_path(self) -> Path:
@@ -61,6 +63,9 @@ def load_settings() -> Settings:
         llm_model=os.getenv("BUILDROOM_LLM_MODEL") or "gpt-4o-mini",
         teams_poll_seconds=int(os.getenv("TEAMS_POLL_SECONDS") or 15),
         teams_channel_url=_https_only(_clean_url(os.getenv("TEAMS_CHANNEL_URL"))),
+        signup_role=os.getenv("BUILDROOM_SIGNUP_ROLE") or "builder",
+        signup_domains=tuple(d.strip().lower().lstrip("@") for d in
+                             (os.getenv("BUILDROOM_SIGNUP_DOMAINS") or "").split(",") if d.strip()),
     )
 
 

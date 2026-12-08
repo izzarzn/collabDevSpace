@@ -4,7 +4,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { HashRouter, Link, NavLink, Route, Routes } from "react-router-dom";
 import { api, session, SIGNED_OUT } from "./api";
 import { BuildDetail } from "./BuildDetail";
-import { InlineAlert, initials, TeamsLink } from "./components";
+import { CopyButton, InlineAlert, initials, TeamsLink } from "./components";
 import { Home } from "./Home";
 import { useLiveEvents, useMe, useSettings } from "./hooks";
 
@@ -12,12 +12,27 @@ const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchOnWindowFocus: true, retry: 1, staleTime: 5_000 } },
 });
 
+const MIN_PASSWORD = 12;
+
 function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
+  const [mode, setMode] = useState<"signin" | "signup">("signin");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [created, setCreated] = useState<{ name: string; agentToken: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const ready = /^\S+@\S+\.\S+$/.test(email.trim()) && password.length > 0;
+  const signup = mode === "signup";
+  const emailOk = /^\S+@\S+\.\S+$/.test(email.trim());
+  const mismatch = signup && confirm.length > 0 && confirm !== password;
+  const ready = emailOk && (signup ? password.length >= MIN_PASSWORD && confirm === password : password.length > 0);
+
+  function switchMode(next: "signin" | "signup") {
+    setMode(next);
+    setError(null);
+    setPassword("");
+    setConfirm("");
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -25,24 +40,58 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
     setBusy(true);
     setError(null);
     try {
-      await api.login(email.trim(), password);
+      if (signup) {
+        const account = await api.signup(email.trim(), password);
+        setCreated({ name: account.name, agentToken: account.agent_token });
+      } else {
+        await api.login(email.trim(), password);
+        onSignedIn();
+      }
       setPassword("");
-      onSignedIn();
+      setConfirm("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Sign-in failed.");
+      setError(err instanceof Error ? err.message : signup ? "Sign-up failed." : "Sign-in failed.");
     } finally {
       setBusy(false);
     }
   }
 
+  if (created) {
+    return (
+      <main className="br-signin">
+        <div className="br-signin__form">
+          <ContentContainer id="signup-done" density="spacious">
+            <ContentContainerSection id="signup-done-body">
+              <ContentContainerHeader
+                id="signup-done-header"
+                title={`Welcome, ${created.name}`}
+                subtitle="Your account is ready. Next time, sign in with your email and password."
+                media={<HighlightedIcon id="signup-done-icon" iconName="check" fill="green" size="md" />}
+                mediaAlignment="top"
+              />
+              <div className="br-stack">
+                <InlineAlert tone="warning">
+                  This VS Code agent token is shown only once. Copy it into your Build Room MCP settings if you run agents.
+                </InlineAlert>
+                <code className="br-token">{created.agentToken}</code>
+                <CopyButton text={created.agentToken} label="Copy agent token" />
+                <Button id="signup-continue" variant="primary" label="Continue to Build space" onClick={onSignedIn} fullWidth />
+              </div>
+            </ContentContainerSection>
+          </ContentContainer>
+        </div>
+      </main>
+    );
+  }
+
   return (
     <main className="br-signin">
-      <form onSubmit={submit} className="br-signin__form">
+      <form onSubmit={submit} className="br-signin__form" noValidate>
         <ContentContainer id="signin-card" density="spacious">
           <ContentContainerSection id="signin-body">
             <ContentContainerHeader
               id="signin-header"
-              title="Sign in to Build Room"
+              title={signup ? "Create your Build Room account" : "Sign in to Build Room"}
               subtitle="Dayforce agentic feature builds"
               media={<HighlightedIcon id="signin-icon" iconName="rocketship" fill="blue" size="md" />}
               mediaAlignment="top"
@@ -52,7 +101,7 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                 id="signin-email"
                 label="Work email"
                 required
-                autocomplete="username"
+                autocomplete={signup ? "email" : "username"}
                 value={email}
                 onChange={setEmail}
                 status={error ? "error" : "default"}
@@ -62,14 +111,44 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                 type="password"
                 label="Password"
                 required
-                autocomplete="current-password"
+                autocomplete={signup ? "new-password" : "current-password"}
                 value={password}
                 onChange={setPassword}
-                helpText="Ask your Build Room admin if you don't have an account."
+                helpText={signup ? `At least ${MIN_PASSWORD} characters.` : undefined}
                 status={error ? "error" : "default"}
               />
+              {signup && (
+                <TextField
+                  id="signup-confirm"
+                  type="password"
+                  label="Confirm password"
+                  required
+                  autocomplete="new-password"
+                  value={confirm}
+                  onChange={setConfirm}
+                  status={mismatch ? "error" : "default"}
+                  helpText={mismatch ? "Passwords do not match." : undefined}
+                />
+              )}
               {error && <InlineAlert tone="error">{error}</InlineAlert>}
-              <Button id="signin-submit" type="submit" variant="primary" label={busy ? "Signing in…" : "Sign in"} disabled={busy || !ready} fullWidth />
+              <Button
+                id="signin-submit"
+                type="submit"
+                variant="primary"
+                label={busy ? (signup ? "Creating account…" : "Signing in…") : signup ? "Create account" : "Sign in"}
+                disabled={busy || !ready}
+                fullWidth
+              />
+              <p className="br-signin__switch evrBodyText2">
+                {signup ? "Already have an account?" : "New to Build Room?"}
+                <Button
+                  id="signin-switch"
+                  variant="tertiary"
+                  size="small"
+                  label={signup ? "Sign in" : "Create an account"}
+                  onClick={() => switchMode(signup ? "signin" : "signup")}
+                />
+              </p>
             </div>
           </ContentContainerSection>
         </ContentContainer>

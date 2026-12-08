@@ -29,6 +29,8 @@ from .notify import Notifier
 from .pipeline import load_pipeline
 from .policy import (
     EMAIL_PATTERN,
+    MIN_PASSWORD_LENGTH,
+    AccountExists,
     HarnessError,
     Member,
     PermissionDenied,
@@ -37,6 +39,7 @@ from .policy import (
     hash_token,
     login,
     mask_secrets,
+    sign_up,
 )
 from .projector import Projector
 from .run_store import VIEW_NAMES, RunStore, validate_filename
@@ -48,7 +51,7 @@ log = logging.getLogger("buildroom.api")
 RUN_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
 MEDIA_TYPES = {".json": "application/json", ".md": "text/markdown"}
 JiraKey = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9]{1,15}-\d{1,7}$")]
-PUBLIC_API = {"/api/health", "/api/auth/login"}
+PUBLIC_API = {"/api/health", "/api/auth/login", "/api/auth/signup", "/api/auth/options"}
 
 
 class NotFound(HarnessError):
@@ -123,6 +126,10 @@ class LoginRequest(BaseModel):
     @classmethod
     def _normalize(cls, value: Any) -> Any:
         return value.strip().lower() if isinstance(value, str) else value
+
+
+class SignUpRequest(LoginRequest):
+    password: str = Field(min_length=MIN_PASSWORD_LENGTH, max_length=256)
 
 
 class Decision(BaseModel):
@@ -207,6 +214,8 @@ def _file_response(name: str, text: str, download: bool) -> Response:
 def create_app(settings: Settings | None = None) -> FastAPI:
     settings = settings or load_settings()
     pipeline = load_pipeline(settings.pipeline_file)
+    if settings.signup_role not in pipeline.roles:
+        raise ValueError(f"BUILDROOM_SIGNUP_ROLE must be one of: {', '.join(pipeline.roles)}")
     store = Store(settings.db_path)
     store.masker = lambda text: mask_secrets(text, settings.secret_values())
     # Teams cards come from TeamsNotifications; the per-gate notifier would post duplicates.
@@ -280,6 +289,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def _not_found(_: Request, exc: NotFound):
         return JSONResponse({"error": str(exc)}, status_code=404)
 
+    @app.exception_handler(AccountExists)
+    async def _exists(_: Request, exc: AccountExists):
+        return JSONResponse({"error": str(exc)}, status_code=409)
+
     @app.exception_handler(HarnessError)
     async def _harness_error(_: Request, exc: HarnessError):
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -317,6 +330,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         token, expires_at, row = result
         return JSONResponse({"token": token, "expires_at": expires_at, "name": row["name"], "role": row["role"]},
                             headers={"Cache-Control": "no-store"})
+
+    signup_throttle = LoginThrottle(max_failures=10, window_seconds=3600)
+
+    @app.get("/api/auth/options")
+    def auth_options() -> dict[str, Any]:
+        return {"signup_domains": list(settings.signup_domains), "min_password_length": MIN_PASSWORD_LENGTH}
+
+    @app.post("/api/auth/signup", status_code=201)
+    def register(body: SignUpRequest, request: Request) -> Response:
+        key = f"ip:{request.client.host if request.client else '?'}"
+        if signup_throttle.blocked(key):
+            return JSONResponse({"error": "Too many sign-ups from this address. Try again later."},
+                                status_code=429, headers={"Retry-After": str(signup_throttle.window)})
+        signup_throttle.failed(key)
+        account = sign_up(store, body.email, body.password, settings.signup_role, settings.signup_domains)
+        METRICS.incr("auth.signup")
+        return JSONResponse(account, status_code=201, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/auth/logout", status_code=204)
     def sign_out(request: Request) -> Response:

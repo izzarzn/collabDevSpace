@@ -23,6 +23,10 @@ class PermissionDenied(HarnessError):
     pass
 
 
+class AccountExists(HarnessError):
+    pass
+
+
 @dataclass(frozen=True)
 class Member:
     name: str
@@ -100,10 +104,35 @@ def login(store: Store, email: str, password: str) -> tuple[str, str, dict] | No
     stored = row["password_hash"] if row and row["password_hash"] else None
     if not verify_password(password, stored or _DUMMY_HASH) or stored is None:
         return None
+    token, expires_at = _new_session(store, row["name"])
+    return token, expires_at, row
+
+
+def _new_session(store: Store, name: str) -> tuple[str, str]:
     token = new_token("brs")
     expires_at = (datetime.now(UTC) + timedelta(hours=SESSION_HOURS)).isoformat(timespec="milliseconds")
-    store.create_session(hash_token(token), row["name"], expires_at)
-    return token, expires_at, row
+    store.create_session(hash_token(token), name, expires_at)
+    return token, expires_at
+
+
+def sign_up(store: Store, email: str, password: str, role: str,
+            allowed_domains: Iterable[str] = ()) -> dict[str, str]:
+    """Create an account and sign it in. The session and agent tokens are shown once; only hashes are kept."""
+    email = normalize_email(email)
+    domains = tuple(allowed_domains)
+    if domains and email.rsplit("@", 1)[1] not in domains:
+        raise HarnessError(f"Sign-up is limited to {', '.join('@' + d for d in domains)} addresses.")
+    check_password_strength(password)
+    if store.member_by_email(email):
+        raise AccountExists("An account with this email already exists. Sign in instead.")
+    base = re.sub(r"[^a-z0-9._-]", "", email.split("@", 1)[0])[:32] or "member"
+    taken = {m["name"] for m in store.list_members()}
+    name = next(n for n in (base if i == 1 else f"{base}-{i}" for i in range(1, 10_000)) if n not in taken)
+    agent_token = new_token("bra")
+    if not store.create_member(name, role, email, hash_password(password), hash_token(agent_token)):
+        raise AccountExists("An account with this email already exists. Sign in instead.")
+    token, expires_at = _new_session(store, name)
+    return {"token": token, "expires_at": expires_at, "name": name, "role": role, "agent_token": agent_token}
 
 
 def bearer_token(authorization: str | None) -> str | None:

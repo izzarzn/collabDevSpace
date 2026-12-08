@@ -68,6 +68,36 @@ def test_login_is_throttled_after_repeated_failures(client):
     assert login(client, "asha@example.com", PASSWORD).status_code == 429
 
 
+def test_sign_up_then_sign_in_with_the_same_password(client):
+    res = client.post("/api/auth/signup", json={"email": "New.Person@Example.com", "password": PASSWORD})
+    assert res.status_code == 201, res.text
+    account = res.json()
+    assert account["name"] == "new.person" and account["role"] == "builder"
+    assert account["agent_token"].startswith("bra_")
+    assert client.get("/api/me", headers={"Authorization": f"Bearer {account['token']}"}).status_code == 200
+    again = login(client, "new.person@example.com", PASSWORD)
+    assert again.status_code == 200 and again.json()["name"] == "new.person"
+    assert login(client, "new.person@example.com", "wrong password here").status_code == 401
+
+
+def test_sign_up_rejects_duplicates_and_weak_passwords(client):
+    dup = client.post("/api/auth/signup", json={"email": "asha@example.com", "password": PASSWORD})
+    assert dup.status_code == 409
+    assert client.post("/api/auth/signup", json={"email": "x@example.com", "password": "short"}).status_code == 422
+    # A second "asha" at another domain gets a unique member name.
+    other = client.post("/api/auth/signup", json={"email": "asha@other.example", "password": PASSWORD}).json()
+    assert other["name"] == "asha-2"
+
+
+def test_sign_up_domain_restriction(settings):
+    from dataclasses import replace
+    with TestClient(create_app(replace(settings, signup_domains=("dayforce.com",)))) as c:
+        assert c.get("/api/auth/options").json()["signup_domains"] == ["dayforce.com"]
+        blocked = c.post("/api/auth/signup", json={"email": "a@gmail.com", "password": PASSWORD})
+        assert blocked.status_code == 400 and "@dayforce.com" in blocked.json()["error"]
+        assert c.post("/api/auth/signup", json={"email": "a@dayforce.com", "password": PASSWORD}).status_code == 201
+
+
 def test_password_change_ends_sessions(settings):
     store = Store(settings.db_path)
     store.upsert_member("asha", "builder", hash_token("bra_asha"), "asha@example.com", hash_password(PASSWORD))

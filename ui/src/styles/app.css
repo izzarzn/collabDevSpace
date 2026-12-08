@@ -64,6 +64,8 @@ h1, h2, h3, h4, p { margin: 0; }
 /* Sign in */
 .br-signin { display: grid; min-height: 100%; place-items: center; padding: var(--evr-spacing-lg); }
 .br-signin__form { width: min(30rem, 100%); }
+.br-signin__switch { display: flex; align-items: center; justify-content: center; gap: var(--evr-spacing-3xs); margin: 0; }
+.br-token { display: block; padding: var(--evr-spacing-xs); overflow-wrap: anywhere; border-radius: var(--evr-radius-2xs); background: var(--evr-surfaces-secondary-default); font-family: monospace; }
 
 /* Composer */
 .br-chips { display: flex; flex-wrap: wrap; gap: var(--evr-spacing-2xs); margin: 0; padding: 0; list-style: none; }
