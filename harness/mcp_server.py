@@ -100,8 +100,9 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
     mcp = _ToolRegistry(server)
     locks: dict[str, asyncio.Lock] = {}
     # Confirmed feature contexts by (repo, base commit, idea): a rerun of the same idea skips the graph and search.
-    feature_cache = JsonCache(settings.cache_dir, "feature_context")
-    graph = graph_client or (StdioGraphClient(settings.kg_command) if settings.kg_command else None)
+    # Both stay None without settings (create_mcp is also used only to list the tools).
+    feature_cache = JsonCache(settings.cache_dir, "feature_context") if settings else None
+    graph = graph_client or (StdioGraphClient(settings.kg_command) if settings and settings.kg_command else None)
     graph_locks: dict[str, asyncio.Lock] = {}  # one graph database per repo, one writer at a time
 
     def owned_run(member: Member, run_id: str) -> dict[str, Any]:

@@ -22,6 +22,8 @@ in order: `plan`, `tasks`, `analyze` (see copilot-instructions for how), all wit
 3. **`tasks`** → `<feature_dir>/tasks.md`. Build Room limits win over the template: at most 8 tasks, at most
    about 10 changed files, each written test first, each tagged with the acceptance criteria it proves, e.g.
    `- [ ] T001 [AC-1] Test + code: balance API client in src/api/leave.ts`. Every AC is covered by a task.
+   Put work on the same source file and its test file in one task (a task may prove several ACs); aim for
+   3-5 tasks. Fewer, coherent tasks make the build stage faster.
 4. **`analyze`** (read-only). If it reports CRITICAL findings or constitution conflicts, fix spec, plan or tasks
    and run it again (at most 2 times). Count the CRITICAL and HIGH findings.
 5. Call `submit_plan` with `plan_path`, `tasks` (id, title, ac_ids), `tasks_path` and `analysis`

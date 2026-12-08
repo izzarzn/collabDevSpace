@@ -12,18 +12,27 @@ on `<feature_dir>/tasks.md` (see copilot-instructions for how), with the Build R
 2. Switch to the run's branch: `git fetch origin`, then `git switch <branch>` if it exists, otherwise
    `git switch -c <branch> origin/<base_branch>`. Never work on the base branch.
 3. `implement` may stop to ask about incomplete checklists: do not ask. A human approved the spec and plan.
-4. For each task in tasks.md, in order:
-   - `log_progress` "Working on T<n>: <title>"
-   - write or update the test for the task's acceptance criteria first
-   - write the smallest code change that makes it pass, following the conventions and the constitution
+4. Check the toolchain **once**: run the runtime version for the test command (e.g. `node --version`,
+   `python --version`) and compare it with what the repo needs (`engines`, constitution, lockfile). If it cannot
+   run the tests, do not install runtimes or write a workaround test harness: skip local test runs, say so in
+   the summary, and let the quality stage run the tests on the server.
+5. Work through tasks.md in order. Consecutive tasks that change the same source and test files form one batch
+   (at most 3 tasks). For each task or batch:
+   - `log_progress` "Working on T<n>[-T<m>]: <title>"
+   - write or update the tests for its acceptance criteria first
+   - write the smallest code change that makes them pass, following the conventions and the constitution
    - open only the files the task names; use `feature_context` line ranges and related tests from `get_run`,
      then search to find symbols instead of reading whole files
-   - run only the related tests locally (quiet output) if the toolchain is available
-   - mark the task `[X]` in tasks.md and commit: `[<run-id>] T<n>: <title>`
+   - run only the related test file locally with quiet output (e.g. `node --test tests/x.test.js`,
+     `pytest -q tests/test_x.py`), not the whole suite; run the full suite once, after the last task
+   - mark the tasks `[X]` in tasks.md and commit: `[<run-id>] T<n>[-T<m>]: <title>`
    - **Everest trigger:** before using or changing an Everest component, read that component's docs.
    - **Figma trigger:** only for the frame named in the spec; read its design context once.
-5. Commit the Spec Kit files of the run (`<feature_dir>/`) too: they are part of the deliverable.
-6. Push the branch: `git push -u origin <branch>` (never force-push, never push the base branch).
-7. Call `advance_stage` with `from_stage='build'` and a summary of what changed.
+6. Commit the Spec Kit files of the run (`<feature_dir>/`) too: they are part of the deliverable.
+7. Push the branch: `git push -u origin <branch>` (never force-push, never push the base branch).
+8. Call `advance_stage` with `from_stage='build'` and a summary of what changed.
+
+If the spec and plan did not change and the run branch already has a commit for every task, do not rebuild:
+check that the tasks are marked `[X]`, then advance.
 
 Keep the change small and focused on the acceptance criteria. Do not refactor unrelated code.
