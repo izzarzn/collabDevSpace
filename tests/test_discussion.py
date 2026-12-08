@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from harness.api import create_app
-from harness.policy import HarnessError, PermissionDenied, hash_token
+from harness.policy import HarnessError, PermissionDenied
 from harness.store import Store
 
 ASHA = {"Authorization": "Bearer brh_asha"}
@@ -14,10 +14,10 @@ PRIYA = {"Authorization": "Bearer brh_priya"}
 
 
 @pytest.fixture
-def client(settings):
+def client(settings, seed_member):
     store = Store(settings.db_path)
-    store.upsert_member("asha", "builder", hash_token("brh_asha"), hash_token("bra_asha"))
-    store.upsert_member("priya", "approver", hash_token("brh_priya"), hash_token("bra_priya"))
+    seed_member(store, "asha", "builder")
+    seed_member(store, "priya", "approver")
     store.close()
     with TestClient(create_app(settings)) as c:
         yield c

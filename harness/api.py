@@ -8,6 +8,9 @@ import binascii
 import json
 import logging
 import re
+import threading
+import time
+from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from typing import Annotated, Any
 
@@ -24,7 +27,17 @@ from .mcp_server import create_mcp
 from .metrics import METRICS
 from .notify import Notifier
 from .pipeline import load_pipeline
-from .policy import HarnessError, Member, PermissionDenied, authenticate, mask_secrets
+from .policy import (
+    EMAIL_PATTERN,
+    HarnessError,
+    Member,
+    PermissionDenied,
+    authenticate,
+    bearer_token,
+    hash_token,
+    login,
+    mask_secrets,
+)
 from .projector import Projector
 from .run_store import VIEW_NAMES, RunStore, validate_filename
 from .store import Store
@@ -35,14 +48,47 @@ log = logging.getLogger("buildroom.api")
 RUN_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
 MEDIA_TYPES = {".json": "application/json", ".md": "text/markdown"}
 JiraKey = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9]{1,15}-\d{1,7}$")]
+PUBLIC_API = {"/api/health", "/api/auth/login"}
 
 
 class NotFound(HarnessError):
     pass
 
 
+class LoginThrottle:
+    """Blocks an email or client address after repeated failed sign-ins."""
+
+    def __init__(self, max_failures: int = 5, window_seconds: int = 900):
+        self.max_failures = max_failures
+        self.window = window_seconds
+        self._failures: dict[str, deque[float]] = defaultdict(deque)
+        self._lock = threading.Lock()
+
+    def _recent(self, key: str, now: float) -> deque[float]:
+        failures = self._failures[key]
+        while failures and failures[0] <= now - self.window:
+            failures.popleft()
+        return failures
+
+    def blocked(self, *keys: str) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            return any(len(self._recent(k, now)) >= self.max_failures for k in keys)
+
+    def failed(self, *keys: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            for k in keys:
+                self._recent(k, now).append(now)
+
+    def succeeded(self, *keys: str) -> None:
+        with self._lock:
+            for k in keys:
+                self._failures.pop(k, None)
+
+
 class AuthMiddleware:
-    """Bearer-token auth. /api uses human tokens, /mcp uses agent tokens."""
+    """Bearer auth. /api uses human login sessions, /mcp uses agent tokens."""
 
     def __init__(self, app, store: Store, pipeline):
         self.app = app
@@ -55,18 +101,28 @@ class AuthMiddleware:
             kind = None
             if path == "/mcp" or path.startswith("/mcp/"):
                 kind = "agent"
-            elif path.startswith("/api/") and path != "/api/health":
+            elif path.startswith("/api/") and path not in PUBLIC_API:
                 kind = "human"
             if kind:
                 headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope["headers"]}
                 member = authenticate(self.store, self.pipeline, headers.get("authorization"), kind)
                 if member is None:
-                    response = JSONResponse({"error": "Missing or invalid token."}, status_code=401,
-                                            headers={"WWW-Authenticate": "Bearer"})
+                    response = JSONResponse({"error": "Sign in again." if kind == "human" else "Missing or invalid token."},
+                                            status_code=401, headers={"WWW-Authenticate": "Bearer"})
                     await response(scope, receive, send)
                     return
                 scope.setdefault("state", {})["member"] = member
         await self.app(scope, receive, send)
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(max_length=254, pattern=EMAIL_PATTERN)
+    password: str = Field(min_length=1, max_length=256)
+
+    @field_validator("email", mode="before")
+    @classmethod
+    def _normalize(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
 
 
 class Decision(BaseModel):
@@ -242,6 +298,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     def health() -> dict[str, Any]:
         return {"ok": True, "pipeline": pipeline.name}
+
+    throttle = LoginThrottle()
+
+    @app.post("/api/auth/login")
+    def sign_in(body: LoginRequest, request: Request) -> Response:
+        email = body.email
+        keys = (f"email:{email}", f"ip:{request.client.host if request.client else '?'}")
+        if throttle.blocked(*keys):
+            return JSONResponse({"error": "Too many failed sign-ins. Try again in 15 minutes."},
+                                status_code=429, headers={"Retry-After": str(throttle.window)})
+        result = login(store, email, body.password)
+        if result is None:
+            throttle.failed(*keys)
+            METRICS.incr("auth.login_failed")
+            return JSONResponse({"error": "Email or password is incorrect."}, status_code=401)
+        throttle.succeeded(*keys)
+        token, expires_at, row = result
+        return JSONResponse({"token": token, "expires_at": expires_at, "name": row["name"], "role": row["role"]},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/auth/logout", status_code=204)
+    def sign_out(request: Request) -> Response:
+        token = bearer_token(request.headers.get("authorization"))
+        if token:
+            store.delete_session(hash_token(token))
+        return Response(status_code=204)
 
     @app.get("/api/me")
     def me(request: Request) -> dict[str, Any]:

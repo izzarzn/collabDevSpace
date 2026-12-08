@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import hmac
 import re
 import secrets
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 
 from .pipeline import Pipeline
 from .store import Store
@@ -25,7 +28,7 @@ class Member:
     name: str
     role: str
     permissions: frozenset[str]
-    kind: str  # "human" (web UI token) or "agent" (MCP token)
+    kind: str  # "human" (web UI session) or "agent" (MCP token)
 
     @property
     def actor(self) -> str:
@@ -43,12 +46,76 @@ def new_token(prefix: str) -> str:
     return f"{prefix}_{secrets.token_urlsafe(32)}"
 
 
-def authenticate(store: Store, pipeline: Pipeline, authorization: str | None, kind: str) -> Member | None:
-    """Resolve a "Bearer <token>" header. Human tokens only work for the web API,
-    agent tokens only work for MCP, so an agent can never act as a human approver."""
+SESSION_HOURS = 12
+MIN_PASSWORD_LENGTH = 12
+EMAIL_PATTERN = r"^[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$"
+_SCRYPT = {"n": 2**14, "r": 8, "p": 1}
+
+
+def normalize_email(email: str) -> str:
+    email = email.strip().lower()
+    if len(email) > 254 or not re.match(EMAIL_PATTERN, email):
+        raise HarnessError("Enter a valid email address.")
+    return email
+
+
+def check_password_strength(password: str) -> None:
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise HarnessError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters.")
+    if len(password) > 256:
+        raise HarnessError("Password is too long.")
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.scrypt(password.encode("utf-8"), salt=salt, dklen=32, **_SCRYPT)
+    b64 = base64.b64encode
+    return f"scrypt${_SCRYPT['n']}${_SCRYPT['r']}${_SCRYPT['p']}${b64(salt).decode()}${b64(digest).decode()}"
+
+
+def verify_password(password: str, stored: str | None) -> bool:
+    try:
+        scheme, n, r, p, salt, digest = (stored or "").split("$")
+        if scheme != "scrypt":
+            return False
+        expected = base64.b64decode(digest)
+        actual = hashlib.scrypt(password.encode("utf-8"), salt=base64.b64decode(salt), dklen=len(expected),
+                                n=int(n), r=int(r), p=int(p))
+    except (ValueError, TypeError):
+        return False
+    return hmac.compare_digest(actual, expected)
+
+
+# Checked when the email is unknown, so a wrong email takes as long as a wrong password.
+_DUMMY_HASH = hash_password(secrets.token_urlsafe(16))
+
+
+def login(store: Store, email: str, password: str) -> tuple[str, str, dict] | None:
+    """Returns (session token, expires_at, member row) or None. The token is shown once; only its hash is kept."""
+    try:
+        email = normalize_email(email)
+    except HarnessError:
+        return None
+    row = store.member_by_email(email)
+    stored = row["password_hash"] if row and row["password_hash"] else None
+    if not verify_password(password, stored or _DUMMY_HASH) or stored is None:
+        return None
+    token = new_token("brs")
+    expires_at = (datetime.now(UTC) + timedelta(hours=SESSION_HOURS)).isoformat(timespec="milliseconds")
+    store.create_session(hash_token(token), row["name"], expires_at)
+    return token, expires_at, row
+
+
+def bearer_token(authorization: str | None) -> str | None:
     if not authorization or not authorization.lower().startswith("bearer "):
         return None
-    token = authorization[7:].strip()
+    return authorization[7:].strip() or None
+
+
+def authenticate(store: Store, pipeline: Pipeline, authorization: str | None, kind: str) -> Member | None:
+    """Resolve a "Bearer <token>" header. Human login sessions only work for the web API,
+    agent tokens only work for MCP, so an agent can never act as a human approver."""
+    token = bearer_token(authorization)
     if not token:
         return None
     row = store.member_by_token_hash(hash_token(token), kind)
@@ -66,7 +133,7 @@ _SECRET_PATTERNS = [
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
     re.compile(r"(?i)(bearer\s+)[A-Za-z0-9\-._~+/]{20,}=*"),
-    re.compile(r"(?i)\b(br[ha])_[A-Za-z0-9\-_]{20,}"),
+    re.compile(r"(?i)\b(br[has])_[A-Za-z0-9\-_]{20,}"),
     re.compile(r"https://[^\s\"']*webhook[^\s\"']*", re.IGNORECASE),
 ]
 

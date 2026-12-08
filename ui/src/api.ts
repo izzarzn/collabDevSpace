@@ -85,6 +85,20 @@ async function fetchFile(url: string): Promise<Response> {
 }
 
 export const api = {
+  login: async (email: string, password: string): Promise<void> => {
+    const res = await fetch("/api/auth/login", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email, password }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new ApiError(errorMessage(body, res.status), res.status);
+    session.save((body as { token: string }).token);
+  },
+  logout: async (): Promise<void> => {
+    await fetch("/api/auth/logout", { method: "POST", headers: authHeader() }).catch(() => undefined);
+    session.clear();
+  },
   me: () => request<Me>("/api/me"),
   settings: () => request<UiSettings>("/api/settings"),
   pipeline: () => request<Pipeline>("/api/pipeline"),

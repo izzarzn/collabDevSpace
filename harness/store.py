@@ -22,9 +22,16 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS members (
     name TEXT PRIMARY KEY,
     role TEXT NOT NULL,
-    human_token_hash TEXT NOT NULL UNIQUE,
+    email TEXT,
+    password_hash TEXT,
     agent_token_hash TEXT NOT NULL UNIQUE,
     created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sessions (
+    token_hash TEXT PRIMARY KEY,
+    member TEXT NOT NULL REFERENCES members(name) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
 );
 CREATE TABLE IF NOT EXISTS runs (
     id TEXT PRIMARY KEY,
@@ -79,11 +86,34 @@ class Store:
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(SCHEMA)
+        self._migrate_members()
         self._lock = threading.RLock()
         # Optional function applied to every event payload (JSON text) before it is stored.
         self.masker: Callable[[str], str] | None = None
         self._commit_hooks: list[Callable[[list[dict[str, Any]]], None]] = []
         self._pending: list[dict[str, Any]] = []
+
+    def _migrate_members(self) -> None:
+        """Older databases stored a human token per member; humans now sign in with email and password."""
+        columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(members)")}
+        if "human_token_hash" in columns:
+            self._conn.executescript("""
+                BEGIN;
+                CREATE TABLE members_new (
+                    name TEXT PRIMARY KEY,
+                    role TEXT NOT NULL,
+                    email TEXT,
+                    password_hash TEXT,
+                    agent_token_hash TEXT NOT NULL UNIQUE,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO members_new (name, role, agent_token_hash, created_at)
+                    SELECT name, role, agent_token_hash, created_at FROM members;
+                DROP TABLE members;
+                ALTER TABLE members_new RENAME TO members;
+                COMMIT;
+            """)
+        self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_members_email ON members(email)")
 
     def close(self) -> None:
         self._conn.close()
@@ -244,22 +274,55 @@ class Store:
         return dict(row) if row else None
 
     # --------------------------------------------------------------- members
-    def upsert_member(self, name: str, role: str, human_token_hash: str, agent_token_hash: str) -> None:
+    def upsert_member(self, name: str, role: str, agent_token_hash: str, email: str | None = None,
+                      password_hash: str | None = None) -> None:
+        """Email and password are kept when not given, so re-issuing an agent token keeps the login."""
         with self.tx() as conn:
             conn.execute(
-                "INSERT INTO members (name, role, human_token_hash, agent_token_hash, created_at)"
-                " VALUES (?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET role = excluded.role,"
-                " human_token_hash = excluded.human_token_hash, agent_token_hash = excluded.agent_token_hash",
-                (name, role, human_token_hash, agent_token_hash, now()),
+                "INSERT INTO members (name, role, email, password_hash, agent_token_hash, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(name) DO UPDATE SET role = excluded.role,"
+                " email = COALESCE(excluded.email, members.email),"
+                " password_hash = COALESCE(excluded.password_hash, members.password_hash),"
+                " agent_token_hash = excluded.agent_token_hash",
+                (name, role, email, password_hash, agent_token_hash, now()),
             )
+            if password_hash is not None:
+                conn.execute("DELETE FROM sessions WHERE member = ?", (name,))
 
-    def member_by_token_hash(self, token_hash: str, kind: str) -> dict[str, Any] | None:
-        column = "human_token_hash" if kind == "human" else "agent_token_hash"
-        rows = self._query(f"SELECT name, role FROM members WHERE {column} = ?", (token_hash,))
+    def set_password(self, name: str, password_hash: str) -> bool:
+        """Also signs the member out everywhere."""
+        with self.tx() as conn:
+            changed = conn.execute("UPDATE members SET password_hash = ? WHERE name = ?",
+                                   (password_hash, name)).rowcount > 0
+            conn.execute("DELETE FROM sessions WHERE member = ?", (name,))
+            return changed
+
+    def member_by_email(self, email: str) -> dict[str, Any] | None:
+        rows = self._query("SELECT name, role, password_hash FROM members WHERE email = ?", (email,))
         return dict(rows[0]) if rows else None
 
+    def member_by_token_hash(self, token_hash: str, kind: str) -> dict[str, Any] | None:
+        """Humans use a login session, agents use their MCP token."""
+        if kind == "human":
+            rows = self._query(
+                "SELECT m.name, m.role FROM sessions s JOIN members m ON m.name = s.member"
+                " WHERE s.token_hash = ? AND s.expires_at > ?", (token_hash, now()))
+        else:
+            rows = self._query("SELECT name, role FROM members WHERE agent_token_hash = ?", (token_hash,))
+        return dict(rows[0]) if rows else None
+
+    def create_session(self, token_hash: str, member: str, expires_at: str) -> None:
+        with self.tx() as conn:
+            conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now(),))
+            conn.execute("INSERT INTO sessions (token_hash, member, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                         (token_hash, member, now(), expires_at))
+
+    def delete_session(self, token_hash: str) -> None:
+        with self.tx() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
     def list_members(self) -> list[dict[str, Any]]:
-        return [dict(r) for r in self._query("SELECT name, role, created_at FROM members ORDER BY name")]
+        return [dict(r) for r in self._query("SELECT name, role, email, created_at FROM members ORDER BY name")]
 
     def remove_member(self, name: str) -> bool:
         with self.tx() as conn:

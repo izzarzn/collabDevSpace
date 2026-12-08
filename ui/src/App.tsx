@@ -13,22 +13,23 @@ const queryClient = new QueryClient({
 });
 
 function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
-  const [token, setToken] = useState("");
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const ready = /^\S+@\S+\.\S+$/.test(email.trim()) && password.length > 0;
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!token.trim()) return;
+    if (!ready) return;
     setBusy(true);
     setError(null);
-    session.save(token.trim());
     try {
-      await api.me();
+      await api.login(email.trim(), password);
+      setPassword("");
       onSignedIn();
-    } catch {
-      session.clear();
-      setError("That token was not accepted. Use your human token (brh_...).");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Sign-in failed.");
     } finally {
       setBusy(false);
     }
@@ -48,18 +49,27 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
             />
             <div className="br-stack">
               <TextField
-                id="signin-token"
-                type="password"
-                label="Human token"
+                id="signin-email"
+                label="Work email"
                 required
-                autocomplete="off"
-                value={token}
-                onChange={setToken}
-                helpText="From 'buildroom add-member'. Kept only for this browser tab."
+                autocomplete="username"
+                value={email}
+                onChange={setEmail}
+                status={error ? "error" : "default"}
+              />
+              <TextField
+                id="signin-password"
+                type="password"
+                label="Password"
+                required
+                autocomplete="current-password"
+                value={password}
+                onChange={setPassword}
+                helpText="Ask your Build Room admin if you don't have an account."
                 status={error ? "error" : "default"}
               />
               {error && <InlineAlert tone="error">{error}</InlineAlert>}
-              <Button id="signin-submit" type="submit" variant="primary" label={busy ? "Checking…" : "Sign in"} disabled={busy || !token.trim()} fullWidth />
+              <Button id="signin-submit" type="submit" variant="primary" label={busy ? "Signing in…" : "Sign in"} disabled={busy || !ready} fullWidth />
             </div>
           </ContentContainerSection>
         </ContentContainer>
@@ -96,7 +106,7 @@ function Shell() {
             <div className="br-user">
               <Avatar id="user-avatar" size="sm" initials={initials(me.data.name)} title={me.data.name} />
               <span className="br-user__text"><strong className="evrBodyText2 evrDemiBold">{me.data.name}</strong><small className="evrCaptionText">{me.data.role}</small></span>
-              <IconButton id="sign-out" iconName="logout" variant="tertiaryNeutral" size="small" ariaLabel="Sign out" onClick={() => session.clear()} />
+              <IconButton id="sign-out" iconName="logout" variant="tertiaryNeutral" size="small" ariaLabel="Sign out" onClick={() => void api.logout()} />
             </div>
           )}
         </div>

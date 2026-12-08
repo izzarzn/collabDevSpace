@@ -22,7 +22,7 @@ from harness.llm import LLMClient, track_usage
 from harness.metrics import METRICS, Metrics
 from harness.notify import Notifier
 from harness.pipeline import CheckRules
-from harness.policy import hash_token, mask_secrets
+from harness.policy import mask_secrets
 from harness.repo import detect_profile, sync_workspace
 from harness.store import Store
 
@@ -30,10 +30,10 @@ MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": 
 
 
 @pytest.fixture
-def client(settings):
+def client(settings, seed_member):
     store = Store(settings.db_path)
-    store.upsert_member("asha", "builder", hash_token("brh_asha"), hash_token("bra_asha"))
-    store.upsert_member("priya", "approver", hash_token("brh_priya"), hash_token("bra_priya"))
+    seed_member(store, "asha", "builder")
+    seed_member(store, "priya", "approver")
     store.close()
     with TestClient(create_app(settings)) as c:
         yield c

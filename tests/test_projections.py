@@ -20,7 +20,7 @@ from harness.checks import Capture, run_checks
 from harness.llm import LLMClient
 from harness.metrics import METRICS
 from harness.pipeline import CheckRules
-from harness.policy import HarnessError, hash_token
+from harness.policy import HarnessError
 from harness.projector import Projector
 from harness.repo import sync_workspace
 from harness.run_store import RunStore, repo_slug, validate_segment
@@ -484,10 +484,10 @@ def test_path_validation_rejects_bad_segments():
             validate_segment(bad, "repo_slug")
 
 
-def test_api_views_artifacts_and_reproject(settings):
+def test_api_views_artifacts_and_reproject(settings, seed_member):
     store = Store(settings.db_path)
-    store.upsert_member("asha", "builder", hash_token("brh_asha"), hash_token("bra_asha"))
-    store.upsert_member("vik", "viewer", hash_token("brh_vik"), hash_token("bra_vik"))
+    seed_member(store, "asha", "builder")
+    seed_member(store, "vik", "viewer")
     store.close()
     asha, vik = {"Authorization": "Bearer brh_asha"}, {"Authorization": "Bearer brh_vik"}
     with TestClient(create_app(settings)) as client:
