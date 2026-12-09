@@ -6,7 +6,7 @@ from dataclasses import replace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from test_workflow import PASS, REVIEW_OK, start, to_gate_plan
+from test_workflow import ANALYSIS_OK, PASS, REVIEW_OK, pass_preview_gate, start, to_gate_plan
 
 from harness.api import create_app
 from harness.config import load_settings
@@ -55,9 +55,7 @@ def test_task_started_on_new_build_and_task_completed_on_pull_request(engine, pe
     build_and_review(engine, agent, run_id, [FINDING])
     build_and_review(engine, agent, run_id)
     engine.advance(agent, run_id, "review")
-    notes.tick()
-    assert len(sent) == 1
-
+    pass_preview_gate(engine, people, run_id)
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     notes.tick()
     notes.tick()

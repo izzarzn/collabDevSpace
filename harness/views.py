@@ -22,7 +22,7 @@ STEPS = ("Discovery", "Development", "Testing", "Validation", "PR")
 STAGE_STEPS = {
     "intake": "Discovery", "repo_scan": "Discovery", "scope": "Discovery", "spec": "Discovery",
     "gate_spec": "Discovery", "plan": "Discovery", "gate_plan": "Discovery",
-    "build": "Development", "quality": "Testing", "review": "Validation",
+    "build": "Development", "quality": "Testing", "review": "Validation", "gate_preview": "Validation",
     "pull_request": "PR", "gate_release": "PR", "done": "PR",
 }
 ENTRY_EVENTS = {

@@ -167,6 +167,19 @@ export interface StartRunInput {
 
 export interface StageView extends PipelineStage {
   state: "done" | "current" | "todo";
+  preview?: boolean;
+}
+
+export interface PreviewInfo {
+  available: boolean;
+  reason?: string;
+  sha?: string;
+  root?: string;
+  pages?: string[];
+  entry?: string;
+  url?: string;
+  expires_in?: number;
+  mocks?: number;
 }
 
 export interface Approval {
@@ -205,6 +218,7 @@ export interface RunView {
     review?: { passed: boolean } | null;
   };
   next_step: string;
+  allow_self_approval?: boolean;
   events: RunEvent[];
 }
 

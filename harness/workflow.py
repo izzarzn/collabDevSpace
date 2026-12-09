@@ -128,6 +128,9 @@ class Engine:
         return stage
 
     def _status_hint(self, run: dict[str, Any]) -> str:
+        if run["status"] == WAITING and self.pipeline.stage(run["current_stage"]).preview:
+            return ("Call wait_for_approval. Tell the user to open the build on the dashboard and try the UI preview: "
+                    "approving raises the pull request, rejecting sends the build back with their comments.")
         return {
             WAITING: "Call wait_for_approval.",
             ESCALATED: "A human must resume the run from the dashboard.",
@@ -266,7 +269,7 @@ class Engine:
             raise HarnessError(f"Unknown run '{run_id}'.")
         at = self.pipeline.index(run["current_stage"])
         stages = [
-            {"id": s.id, "title": s.title, "agent": s.agent, "gate": s.gate,
+            {"id": s.id, "title": s.title, "agent": s.agent, "gate": s.gate, "preview": s.preview,
              "state": "done" if i < at or run["status"] == COMPLETED else "current" if i == at else "todo"}
             for i, s in enumerate(self.pipeline.stages)
         ]
@@ -282,6 +285,7 @@ class Engine:
             "next_step": self.guidance(run),
             "policy": self._policy(run, stage),
             "limits": {"scope": self.pipeline.scope.model_dump(), "checks": self.pipeline.checks.model_dump()},
+            "allow_self_approval": self.pipeline.allow_self_approval,
         }
 
     def _policy(self, run: dict[str, Any], stage: StageDef) -> dict[str, Any]:
@@ -395,7 +399,8 @@ class Engine:
             parts.append("Open change requests to apply: " + " | ".join(c["text"] for c in open_changes))
         feedback = [f for f in data.get("feedback", []) if f["back_to"] == stage.id and not f.get("addressed")]
         if feedback:
-            parts.append("Reviewer feedback to address: " + " | ".join(f["comment"] or "(no comment)" for f in feedback))
+            parts.append("Feedback to address (from review or approval): "
+                         + " | ".join(f["comment"] or "(no comment)" for f in feedback))
         parts += [hints[m] for m in missing]
         if stage.id == "repo_scan" and data.get("repo_profile") and not data.get("feature_context"):
             parts.append("Before reading source files, call retrieve_feature_context, open only the returned line "

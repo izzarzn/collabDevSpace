@@ -39,6 +39,13 @@ def pass_spec_gate(engine, people, run_id):
         engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
 
 
+def pass_preview_gate(engine, people, run_id):
+    """Approve the UI preview gate when the pipeline has one."""
+    run = engine.store.get_run(run_id)
+    if engine.pipeline.stage(run["current_stage"]).preview:
+        engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+
+
 def to_gate_plan(engine, people, run_id):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "intake")
@@ -73,6 +80,7 @@ def test_happy_path_reaches_done(engine, people):
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
+    pass_preview_gate(engine, people, run_id)
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
     release = engine.store.pending_approval(run_id)
@@ -169,6 +177,7 @@ def test_release_gate_needs_release_permission(engine, people):
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
+    pass_preview_gate(engine, people, run_id)
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
     gate_only = Member(name="asha", role="builder", kind="human",
@@ -230,6 +239,7 @@ def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
+    pass_preview_gate(engine, people, run_id)
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
 
     engine.request_change(people["priya"], run_id, "Also show pending requests")

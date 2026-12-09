@@ -80,6 +80,16 @@ stages:
     tools: [submit_review]
     tool_budget: 10
 
+  # UI preview gate: the approver opens the built UI (the checked commit, sandboxed) in the dashboard.
+  # Approve to raise the pull request; reject with a comment to send the build back to the Builder with it.
+  # Delete this block to raise the pull request straight after the AI review.
+  - id: gate_preview
+    title: Preview approval
+    gate: true
+    preview: true
+    permission: approve_gate
+    on_reject: build
+
   - id: pull_request
     title: Pull request
     agent: releaser
