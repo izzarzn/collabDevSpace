@@ -1,6 +1,6 @@
 import {
   Avatar, Button, EmptyState, HighlightedIcon, Icon, IconButton, Modal, ModalBody, ModalHeader, NotificationBanner,
-  NotificationBannerBody, Popover, PopoverBody, PopoverFooter, PopoverHeader, Spinner, Tag, type TTagStatus,
+  NotificationBannerBody, Popover, PopoverBody, PopoverFooter, PopoverHeader, Spinner, Tag, Tooltip, type TTagStatus,
 } from "@ceridianhcm/components";
 import { useId, useRef, useState, type ReactNode } from "react";
 import { api, session } from "./api";
@@ -54,16 +54,19 @@ export function ExternalLink({ href, children, className }: { href: string | nul
 export function TeamsLink({ url, label = "Open Teams channel" }: { url: string | null | undefined; label?: string }) {
   const id = useEvrId("teams");
   const safe = safeHref(url);
+  const text = safe ? label : "Teams channel not configured (set TEAMS_CHANNEL_URL)";
   return (
-    <IconButton
-      id={id}
-      iconName="chatBubbles"
-      variant="tertiaryNeutral"
-      size="small"
-      ariaLabel={safe ? label : "Teams channel not configured (set TEAMS_CHANNEL_URL)"}
-      disabled={!safe}
-      onClick={() => safe && window.open(safe, "_blank", "noopener,noreferrer")}
-    />
+    <Tooltip id={`${id}-tooltip`} title={text} placement="bottomLeft">
+      <IconButton
+        id={id}
+        iconName="chatBubbles"
+        variant="tertiaryNeutral"
+        size="small"
+        ariaLabel={text}
+        disabled={!safe}
+        onClick={() => safe && window.open(safe, "_blank", "noopener,noreferrer")}
+      />
+    </Tooltip>
   );
 }
 

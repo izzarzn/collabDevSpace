@@ -1,6 +1,6 @@
 import {
   Avatar, Button, ContentContainer, Icon, IconButton, NotificationBanner, NotificationBannerBody,
-  NotificationBannerFooter, NotificationBannerFooterActions, NotificationBannerHeader, Omnibar,
+  NotificationBannerFooter, NotificationBannerFooterActions, NotificationBannerHeader, Omnibar, Tooltip,
 } from "@ceridianhcm/components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
@@ -269,8 +269,10 @@ export function BuildDetail() {
 
               {!chatOpen && (
                 <div className="br-chat-launcher">
-                  <IconButton id="discussion-open" iconName="chatBubbles" variant="primary" size="large" ariaLabel={unread ? `Open discussion, ${unread} new` : "Open discussion"}
-                    onClick={() => setChatOpen(true)} />
+                  <Tooltip id="discussion-open-tooltip" title={unread ? `Open discussion, ${unread} new` : "Open discussion"} placement="leftCenter">
+                    <IconButton id="discussion-open" iconName="chatBubbles" variant="primary" size="large" ariaLabel={unread ? `Open discussion, ${unread} new` : "Open discussion"}
+                      onClick={() => setChatOpen(true)} />
+                  </Tooltip>
                   {unread > 0 && <span className="br-chat-launcher__count evrCaptionText evrBold" aria-hidden="true">{unread > 99 ? "99+" : unread}</span>}
                 </div>
               )}

@@ -167,9 +167,9 @@ function RecentBuilds() {
     <nav className="br-recent" aria-label="Recent builds">
       <button type="button" className="br-nav__item br-recent__toggle" aria-expanded={expanded} aria-controls="recent-builds-list"
         onClick={() => setExpanded(!expanded)}>
-        <Icon name="rocketship" size="md" />
+        <HighlightedIcon id="recent-builds-icon" iconName="timeUndo" fill="blue" size="sm" shape="square" />
         <span className="br-recent__label">Recent builds</span>
-        <Icon name={expanded ? "chevronUp" : "chevronDown"} size="sm" />
+        <Icon name={expanded ? "chevronUp" : "chevronDown"} size="sm" fill={expanded ? "--evr-interactive-primary-default" : undefined} />
       </button>
       {expanded && (list.length ? (
         <ul id="recent-builds-list" className="br-recent__list">

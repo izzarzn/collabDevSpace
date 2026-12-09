@@ -243,7 +243,7 @@ function PlanPanel({ view }: { view: RunView }) {
         <div className="br-box-grid">
           <Box title={`Tasks (${selected.tasks.length})`} wide>
             <table className="br-mini-table">
-              <thead><tr><th>Task</th><th>Title</th><th>Covers</th></tr></thead>
+              <thead><tr><th>Task</th><th>Title</th><th className="br-col-inset">Covers</th></tr></thead>
               <tbody>{selected.tasks.map((t) => <tr key={t.id}><td><code>{t.id}</code></td><td>{t.title}</td><td><div className="br-chip-row">{t.ac_ids.map((a) => <Badge key={a} tone="neutral" label={a} />)}</div></td></tr>)}</tbody>
             </table>
           </Box>
@@ -279,7 +279,7 @@ function GatePanel({ view, stage, me }: { view: RunView; stage: StageView; me: M
       <Box title="Approval history" wide>
         {history.length ? (
           <table className="br-mini-table">
-            <thead><tr><th>Requested</th><th>Decision</th><th>By</th><th>Comment</th></tr></thead>
+            <thead><tr><th>Requested</th><th className="br-col-inset">Decision</th><th>By</th><th>Comment</th></tr></thead>
             <tbody>
               {history.map((a) => (
                 <tr key={a.id}>
@@ -354,7 +354,7 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
           <Box title="Checks" wide>
             {results.length ? (
               <table className="br-mini-table">
-                <thead><tr><th>Check</th><th>Result</th><th>Command</th><th>Time</th><th>Log</th></tr></thead>
+                <thead><tr><th>Check</th><th className="br-col-inset">Result</th><th>Command</th><th>Time</th><th className="br-col-inset">Log</th></tr></thead>
                 <tbody>{results.map((r) => (
                   <tr key={r.name}>
                     <td>{r.name}</td>
