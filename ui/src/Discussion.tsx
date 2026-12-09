@@ -100,11 +100,11 @@ export function Discussion({ view, me, teamsUrl }: { view: RunView; me: Me; team
   const isOwner = run.owner === me.name;
   const canPost = me.permissions.includes("comment");
   const [kind, setKind] = useState<DiscussionKind>("comment");
+  const postKind: DiscussionKind = isOwner ? "comment" : kind;
   const [text, setText] = useState("");
-  const [filter, setFilter] = useState<"all" | "open">("all");
 
   const post = useMutation({
-    mutationFn: () => api.postDiscussion(run.id, kind, text.trim()),
+    mutationFn: () => api.postDiscussion(run.id, postKind, text.trim()),
     onSuccess: () => {
       setText("");
       void client.invalidateQueries({ queryKey: ["run", run.id] });
@@ -113,10 +113,9 @@ export function Discussion({ view, me, teamsUrl }: { view: RunView; me: Me; team
   });
 
   const items = run.data.discussion ?? [];
-  const open = items.filter((i) => i.status === "proposed" || i.status === "in_progress");
   const entries: Entry[] = [
-    ...(filter === "open" ? open : items).map((item) => ({ kind: "item" as const, at: item.at, item })),
-    ...(filter === "all" ? view.events.filter((e) => e.type === "teams_notified").map((event) => ({ kind: "teams" as const, at: event.created_at, event })) : []),
+    ...items.map((item) => ({ kind: "item" as const, at: item.at, item })),
+    ...view.events.filter((e) => e.type === "teams_notified").map((event) => ({ kind: "teams" as const, at: event.created_at, event })),
   ].sort((a, b) => a.at.localeCompare(b.at));
 
   function submit(event: FormEvent) {
@@ -127,17 +126,12 @@ export function Discussion({ view, me, teamsUrl }: { view: RunView; me: Me; team
   return (
     <section className="br-discussion" aria-label="Discussion">
       <div className="br-discussion__head">
-        <SegmentedButtonGroup id="discussion-filter" ariaLabel="Show" selectedOption={`discussion-filter-${filter}`}
-          onChange={(id) => setFilter(id.endsWith("open") ? "open" : "all")}>
-          <SegmentedButton id="discussion-filter-all" label={`All (${items.length})`} />
-          <SegmentedButton id="discussion-filter-open" label={`Open suggestions (${open.length})`} />
-        </SegmentedButtonGroup>
         <p className="evrCaptionText">
-          {isOwner ? "You own this build: approve or reject suggestions. Approving rebuilds the plan." : `Only the owner (${run.owner}) can approve or reject suggestions.`}
+          {isOwner ? "You own this build: comment here, and approve or reject the team's suggestions. Approving rebuilds the plan." : `Only the owner (${run.owner}) can approve or reject suggestions.`}
         </p>
       </div>
       {entries.length === 0 ? (
-        <Empty title={filter === "open" ? "No open suggestions" : "No messages yet"} subtitle={filter === "open" ? undefined : "Start the discussion below."} />
+        <Empty title="No messages yet" subtitle="Start the discussion below." />
       ) : (
         <ul className="br-messages">
           {entries.map((e) => e.kind === "item"
@@ -147,18 +141,22 @@ export function Discussion({ view, me, teamsUrl }: { view: RunView; me: Me; team
       )}
       {canPost && (
         <form className="br-discussion__composer" onSubmit={submit}>
-          <SegmentedButtonGroup id="discussion-kind" ariaLabel="Message type" selectedOption={`discussion-kind-${kind}`}
-            onChange={(id) => setKind(id.endsWith("suggestion") ? "suggestion" : "comment")}>
-            <SegmentedButton id="discussion-kind-comment" label="Comment" icon="chatBubble" />
-            <SegmentedButton id="discussion-kind-suggestion" label="Suggestion" icon="sparkle" />
-          </SegmentedButtonGroup>
-          <TextArea id="discussion-text" label={kind === "suggestion" ? "Your suggestion" : "Your comment"} value={text} onChange={setText} charLimit={2000}
-            helpText={kind === "suggestion" ? "Suggest a change to the plan. The owner can approve it to replan." : "Share a thought with the team."} />
-          {kind === "suggestion" && run.status === "completed" && <InlineAlert tone="info">This build is finished. Start a new build for further changes.</InlineAlert>}
+          {!isOwner && (
+            <div className="br-kind-switch">
+              <SegmentedButtonGroup id="discussion-kind" ariaLabel="Message type" selectedOption={`discussion-kind-${kind}`}
+                onChange={(id) => setKind(id.endsWith("suggestion") ? "suggestion" : "comment")}>
+                <SegmentedButton id="discussion-kind-comment" label="Comment" icon="chatBubble" />
+                <SegmentedButton id="discussion-kind-suggestion" label="Suggestion" icon="sparkle" />
+              </SegmentedButtonGroup>
+            </div>
+          )}
+          <TextArea id="discussion-text" label={postKind === "suggestion" ? "Your suggestion" : "Your comment"} value={text} onChange={setText} charLimit={2000}
+            helpText={postKind === "suggestion" ? "Suggest a change to the plan. The owner can approve it to replan." : "Share a thought with the team."} />
+          {postKind === "suggestion" && run.status === "completed" && <InlineAlert tone="info">This build is finished. Start a new build for further changes.</InlineAlert>}
           {post.isError && <InlineAlert tone="error" onDismiss={() => post.reset()}>{(post.error as Error).message}</InlineAlert>}
           <div className="br-inline-actions br-inline-actions--end">
-            <Button id="discussion-send" type="submit" size="small" variant="primary" startIcon="send" label={kind === "suggestion" ? "Suggest" : "Post"}
-              disabled={!text.trim() || post.isPending || (kind === "suggestion" && run.status === "completed")} />
+            <Button id="discussion-send" type="submit" size="small" variant="primary" startIcon="send" label={postKind === "suggestion" ? "Suggest" : "Post"}
+              disabled={!text.trim() || post.isPending || (postKind === "suggestion" && run.status === "completed")} />
           </div>
         </form>
       )}

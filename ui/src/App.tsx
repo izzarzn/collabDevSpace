@@ -1,12 +1,12 @@
-import { Avatar, Button, ContentContainer, ContentContainerHeader, ContentContainerSection, EverestProvider, HighlightedIcon, Icon, IconButton, TextField } from "@ceridianhcm/components";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Button, ContentContainer, ContentContainerHeader, ContentContainerSection, Divider, EverestProvider, HighlightedIcon, Icon, IconButton, Tag, TextField } from "@ceridianhcm/components";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { useEffect, useState, type FormEvent } from "react";
-import { HashRouter, Link, NavLink, Route, Routes } from "react-router-dom";
+import { HashRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { api, session, SIGNED_OUT } from "./api";
 import { BuildDetail } from "./BuildDetail";
-import { CopyButton, InlineAlert, initials, TeamsLink } from "./components";
+import { CopyButton, InlineAlert, ProfileMenu, timeAgo } from "./components";
 import { Home } from "./Home";
-import { useLiveEvents, useMe, useSettings } from "./hooks";
+import { useLiveEvents, useMe } from "./hooks";
 
 const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchOnWindowFocus: true, retry: 1, staleTime: 5_000 } },
@@ -157,46 +157,79 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   );
 }
 
+function RecentBuilds() {
+  const runs = useQuery({ queryKey: ["runs"], queryFn: api.runs });
+  const location = useLocation();
+  const focused = location.pathname === "/" ? new URLSearchParams(location.search).get("build") : null;
+  const list = (runs.data ?? []).slice().sort((a, b) => b.created_at.localeCompare(a.created_at));
+  const [expanded, setExpanded] = useState(true);
+  return (
+    <nav className="br-recent" aria-label="Recent builds">
+      <button type="button" className="br-nav__item br-recent__toggle" aria-expanded={expanded} aria-controls="recent-builds-list"
+        onClick={() => setExpanded(!expanded)}>
+        <Icon name="rocketship" size="md" />
+        <span className="br-recent__label">Recent builds</span>
+        <Icon name={expanded ? "chevronUp" : "chevronDown"} size="sm" />
+      </button>
+      {expanded && (list.length ? (
+        <ul id="recent-builds-list" className="br-recent__list">
+          {list.map((r) => (
+            <li key={r.id}>
+              <Link to={`/?build=${encodeURIComponent(r.id)}`} className={`br-recent__item evrBodyText2${focused === r.id ? " is-active" : ""}`}
+                aria-current={focused === r.id ? "true" : undefined} title={`${r.title} · ${timeAgo(r.created_at)}`}>
+                {r.title}
+              </Link>
+            </li>
+          ))}
+        </ul>
+      ) : <p id="recent-builds-list" className="evrCaptionText br-muted br-recent__empty">{runs.isLoading ? "Loading…" : "No builds yet."}</p>)}
+    </nav>
+  );
+}
+
 function Shell() {
   const me = useMe();
-  const settings = useSettings();
   const live = useLiveEvents();
+  const [navOpen, setNavOpen] = useState(false);
 
   return (
-    <div className="br-shell">
-      <aside className="br-nav-rail" aria-label="Build Room">
-        <Link className="br-brand" to="/" aria-label="Build Room home">
-          <HighlightedIcon id="brand-icon" iconName="rocketship" fill="blue" size="sm" />
-          <span><strong className="evrBodyText1 evrDemiBold">Build Room</strong><small className="evrCaptionText">Dayforce</small></span>
-        </Link>
-        <nav className="br-nav" aria-label="Main navigation">
-          <NavLink end to="/" className={({ isActive }) => `br-nav__item${isActive ? " is-active" : ""}`}>
-            <Icon name="home" size="md" />Build space
-          </NavLink>
-        </nav>
-        <div className="br-nav-rail__footer">
-          <p className="br-live evrCaptionText" role="status">
-            <span className={`br-live__dot${live ? " is-live" : ""}`} aria-hidden />{live ? "Live updates on" : "Connecting…"}
-          </p>
-          <div className="br-nav-rail__actions">
-            <TeamsLink url={settings.data?.teams_channel_url} label="Open the team's Teams channel" />
-          </div>
-          {me.data && (
-            <div className="br-user">
-              <Avatar id="user-avatar" size="sm" initials={initials(me.data.name)} title={me.data.name} />
-              <span className="br-user__text"><strong className="evrBodyText2 evrDemiBold">{me.data.name}</strong><small className="evrCaptionText">{me.data.role}</small></span>
-              <IconButton id="sign-out" iconName="logout" variant="tertiaryNeutral" size="small" ariaLabel="Sign out" onClick={() => void api.logout()} />
-            </div>
-          )}
+    <div className="br-app">
+      <header className="br-header">
+        <div className="br-header__start">
+          <IconButton id="nav-toggle" iconName="menu" variant="tertiaryNeutral" size="large"
+            ariaLabel={navOpen ? "Hide navigation" : "Show navigation"} ariaExpanded={navOpen} ariaControls="app-nav"
+            onClick={() => setNavOpen(!navOpen)} />
+          <Link className="br-brand" to="/" aria-label="Build Room home">
+            <HighlightedIcon id="brand-icon" iconName="rocketship" fill="blue" size="sm" />
+            <span className="evrHeading3">Build Room</span>
+          </Link>
+          <Divider vertical variant="lowEmp" className="br-header__divider" />
+          <span className="br-header__product evrBodyText1 br-muted">Dayforce</span>
         </div>
-      </aside>
-      <main id="main-content" className="br-content">
-        <Routes>
-          <Route path="/" element={<Home />} />
-          <Route path="/builds/:id" element={<BuildDetail />} />
-          <Route path="*" element={<div className="br-page-state"><h1 className="evrHeading2">Page not found</h1><Link className="evrHyperlink" to="/">Back to Build space</Link></div>} />
-        </Routes>
-      </main>
+        <div className="br-header__end">
+          <span role="status">
+            <Tag id="live-status" label={live ? "Live updates on" : "Connecting…"} status={live ? "success" : "default"} startIcon="broadcast" />
+          </span>
+          {me.data && <ProfileMenu me={me.data} />}
+        </div>
+      </header>
+      <div className={`br-shell${navOpen ? "" : " br-shell--nav-hidden"}`}>
+        <aside id="app-nav" className="br-nav-rail" aria-label="Build Room" hidden={!navOpen}>
+          <nav className="br-nav" aria-label="Main navigation">
+            <NavLink end to="/" className={({ isActive }) => `br-nav__item${isActive ? " is-active" : ""}`}>
+              <Icon name="home" size="md" />Build space
+            </NavLink>
+          </nav>
+          <RecentBuilds />
+        </aside>
+        <main id="main-content" className="br-content">
+          <Routes>
+            <Route path="/" element={<Home />} />
+            <Route path="/builds/:id" element={<BuildDetail />} />
+            <Route path="*" element={<div className="br-page-state"><h1 className="evrHeading2">Page not found</h1><Link className="evrHyperlink" to="/">Back to Build space</Link></div>} />
+          </Routes>
+        </main>
+      </div>
     </div>
   );
 }

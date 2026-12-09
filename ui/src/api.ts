@@ -12,13 +12,19 @@ import type {
 } from "./types";
 
 const TOKEN_KEY = "br_token";
+const SIGNED_IN_KEY = "br_signed_in_at";
 export const SIGNED_OUT = "br:signed-out";
 
 export const session = {
   token: () => sessionStorage.getItem(TOKEN_KEY),
-  save: (token: string) => sessionStorage.setItem(TOKEN_KEY, token),
+  signedInAt: () => sessionStorage.getItem(SIGNED_IN_KEY),
+  save: (token: string) => {
+    sessionStorage.setItem(TOKEN_KEY, token);
+    sessionStorage.setItem(SIGNED_IN_KEY, new Date().toISOString());
+  },
   clear: () => {
     sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(SIGNED_IN_KEY);
     window.dispatchEvent(new Event(SIGNED_OUT));
   },
 };

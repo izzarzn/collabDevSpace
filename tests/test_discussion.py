@@ -42,6 +42,28 @@ def test_start_run_from_ui_keeps_inputs_for_agents(client):
     assert brief["context"]["inputs"]["jira"] == ["DF-1234"]
 
 
+def test_target_repo_gets_the_branch_and_references_reach_the_agents(client):
+    run = start(client, repos=[
+        {"url": "https://github.com/org/shared-lib", "role": "reference"},
+        {"url": "https://github.com/org/app", "branch": "develop", "role": "target"},
+        {"url": "https://github.com/org/other", "role": "reference"},
+    ])
+    view = client.get(f"/api/runs/{run['id']}", headers=PRIYA).json()
+    assert (view["run"]["repo_url"], view["run"]["base_branch"]) == ("https://github.com/org/app", "develop")
+    assert [r["role"] for r in view["run"]["data"]["inputs"]["repos"]] == ["target", "reference", "reference"]
+    refs = client.app.state.engine.agent_view(run["id"])["context"]
+    assert "inputs" in refs  # intake still sees every repo with its role
+
+
+@pytest.mark.parametrize("repos", [
+    [{"url": "https://github.com/org/a", "role": "target"}, {"url": "https://github.com/org/b", "role": "target"}],
+    [{"url": "https://github.com/org/a"}, {"url": "https://github.com/org/a", "role": "reference"}],
+])
+def test_start_run_needs_one_target_and_distinct_repos(client, repos):
+    body = {"title": "Leave widget", "idea": "Show the leave balance", "repos": repos}
+    assert client.post("/api/runs", headers=ASHA, json=body).status_code == 422
+
+
 @pytest.mark.parametrize("bad", [
     {"repos": [{"url": "javascript:alert(1)"}]},
     {"repos": [{"url": "https://github.com/org/repo", "branch": "../main"}]},
@@ -99,6 +121,14 @@ def test_only_the_owner_decides_and_approval_rebuilds_the_plan(client):
     assert runs[0]["comments"] == 2 and runs[0]["open_suggestions"] == 0
     types = [e["type"] for e in view["events"]]
     assert {"discussion_posted", "suggestion_decided", "change_requested"} <= set(types)
+
+
+def test_owner_can_comment_but_not_suggest(client):
+    run_id = start(client)["id"]
+    base = f"/api/runs/{run_id}/discussion"
+    assert client.post(base, headers=ASHA, json={"kind": "comment", "text": "Starting now"}).status_code == 201
+    assert client.post(base, headers=ASHA, json={"kind": "suggestion", "text": "Add a tooltip"}).status_code == 403
+    assert client.post(base, headers=PRIYA, json={"kind": "suggestion", "text": "Add a tooltip"}).status_code == 201
 
 
 def test_agents_cannot_decide_suggestions(engine, people):
