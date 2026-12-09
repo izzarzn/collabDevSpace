@@ -128,6 +128,9 @@ class Engine:
         return stage
 
     def _status_hint(self, run: dict[str, Any]) -> str:
+        if run["status"] == WAITING and self.pipeline.stage(run["current_stage"]).preview:
+            return ("Call wait_for_approval. Tell the user to open the build on the dashboard and try the UI preview: "
+                    "approving raises the pull request, rejecting sends the build back with their comments.")
         return {
             WAITING: "Call wait_for_approval.",
             ESCALATED: "A human must resume the run from the dashboard.",
@@ -266,7 +269,7 @@ class Engine:
             raise HarnessError(f"Unknown run '{run_id}'.")
         at = self.pipeline.index(run["current_stage"])
         stages = [
-            {"id": s.id, "title": s.title, "agent": s.agent, "gate": s.gate,
+            {"id": s.id, "title": s.title, "agent": s.agent, "gate": s.gate, "preview": s.preview,
              "state": "done" if i < at or run["status"] == COMPLETED else "current" if i == at else "todo"}
             for i, s in enumerate(self.pipeline.stages)
         ]
@@ -324,7 +327,7 @@ class Engine:
         data = run["data"]
         profile = data.get("repo_profile") or {}
         scope = data.get("scope") or {}
-        checks = data.get("checks")
+        checks = current(data, "checks")
         available = {
             "idea": lambda: run["idea"],
             "stack": lambda: profile.get("stack"),
@@ -339,8 +342,8 @@ class Engine:
             # Read-only code to learn from; changes and the pull request go to the target repo only.
             "reference_repos": lambda: [r for r in (data.get("inputs") or {}).get("repos", [])
                                         if r.get("role") == "reference"],
-            "checks": lambda: {k: checks.get(k) for k in ("sha", "passed", "summary", "failed_attempts")}
-            if checks else None,
+            "checks": lambda: {**{k: checks.get(k) for k in ("sha", "passed", "summary")},
+                               "failed_attempts": data.get("checks_failed_attempts", 0)} if checks else None,
             "pull_request": lambda: data.get("pull_request"),
             "feature_context": lambda: {k: v for k, v in data["feature_context"].items() if k != "metrics"}
             if data.get("feature_context") else None,
@@ -395,7 +398,8 @@ class Engine:
             parts.append("Open change requests to apply: " + " | ".join(c["text"] for c in open_changes))
         feedback = [f for f in data.get("feedback", []) if f["back_to"] == stage.id and not f.get("addressed")]
         if feedback:
-            parts.append("Reviewer feedback to address: " + " | ".join(f["comment"] or "(no comment)" for f in feedback))
+            parts.append("Feedback to address (from review or approval): "
+                         + " | ".join(f["comment"] or "(no comment)" for f in feedback))
         parts += [hints[m] for m in missing]
         if stage.id == "repo_scan" and data.get("repo_profile") and not data.get("feature_context"):
             parts.append("Before reading source files, call retrieve_feature_context, open only the returned line "

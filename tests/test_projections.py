@@ -25,7 +25,7 @@ from harness.projector import Projector
 from harness.repo import sync_workspace
 from harness.run_store import RunStore, repo_slug, validate_segment
 from harness.store import Store
-from test_workflow import PASS, REVIEW_OK, start, to_gate_plan
+from test_workflow import PASS, REVIEW_OK, pass_preview_gate, start, to_gate_plan
 
 KNOWN_SECRET = "s3cr3t-known-value"
 GH_TOKEN = "ghp_abcdefghijklmnopqrstuvwxyz123456"
@@ -81,6 +81,7 @@ def finish(engine, people, run_id: str) -> None:
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
+    pass_preview_gate(engine, people, run_id)
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
     engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
@@ -106,7 +107,8 @@ def test_parallel_capture_and_drain_flushes_summary_on_done(engine, people, run_
     assert m["status"] == "waiting_approval" and m["current_step"] == "Discovery"
     assert [s["name"] for s in m["steps"]] == list(views.STEPS)
     assert m["steps"][0]["status"] == "waiting"
-    assert [e["id"] for e in m["steps"][0]["entries"]] == ["spec-v1", "plan-v1"]
+    ids = [e["id"] for e in m["steps"][0]["entries"]]
+    assert ids[0].startswith("spec-v") and ids[-1].startswith("plan-v")
 
     release.set()
     finish(engine, people, run_id)

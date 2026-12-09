@@ -31,6 +31,8 @@ class StageDef(BaseModel):
     gate: bool = False
     permission: Permission | None = None
     on_reject: str | None = None
+    # A gate where the approver tries the built UI (served from the checked commit) before deciding.
+    preview: bool = False
     requires: list[Requirement] = Field(default_factory=list)
     tools: list[str] = Field(default_factory=list)
     tool_budget: int | None = Field(None, ge=1)
@@ -106,6 +108,10 @@ class Pipeline(BaseModel):
                     raise ValueError(f"gate '{stage.id}' needs permission approve_gate or approve_release")
                 if stage.on_reject not in ids[:i] or self.stages[ids.index(stage.on_reject)].gate:
                     raise ValueError(f"gate '{stage.id}' on_reject must be an earlier non-gate stage")
+                if stage.preview and "checks_passed" not in {r for s in self.stages[:i] for r in s.requires}:
+                    raise ValueError(f"preview gate '{stage.id}' must come after the quality checks")
+            elif stage.preview:
+                raise ValueError(f"stage '{stage.id}': only gates can have preview")
         if self.change_request_stage not in ids or self.stage(self.change_request_stage).gate:
             raise ValueError("change_request_stage must be a non-gate stage")
         for item in self.scope.required_checks:

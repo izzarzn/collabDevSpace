@@ -17,7 +17,7 @@ export const STEPS: WorkflowStep[] = [
   { id: "discovery", label: "Discovery", summary: "Take in the idea, learn the repository, check the scope, write the spec and get it approved.", stages: ["intake", "repo_scan", "scope", "spec", "gate_spec"] },
   { id: "planning", label: "Planning", summary: "Design the solution, split it into tasks and get the plan approved.", stages: ["plan", "gate_plan"] },
   { id: "building", label: "Building", summary: "Write the tests first, then the code.", stages: ["build"] },
-  { id: "testing", label: "Testing", summary: "Run the quality checks and the AI review.", stages: ["quality", "review"] },
+  { id: "testing", label: "Testing", summary: "Run the quality checks, the AI review and try the UI preview.", stages: ["quality", "review", "gate_preview"] },
   { id: "completed", label: "Completed", summary: "Open the pull request, get release approval and finish the build.", stages: ["pull_request", "gate_release", "done"] },
 ];
 

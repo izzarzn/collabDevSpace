@@ -77,6 +77,16 @@ def sync_workspace(repo_url: str, dest: Path, ref: str, token: str | None, sha: 
     return _git(["rev-parse", "HEAD"], dest, None)
 
 
+def head_sha(workspace: Path) -> str | None:
+    """The commit checked out in a workspace, or None when it is not a Git checkout."""
+    if not (workspace / ".git").exists():
+        return None
+    try:
+        return _git(["rev-parse", "HEAD"], workspace, None, timeout=30)
+    except HarnessError:
+        return None
+
+
 def _check_rev(rev: str) -> str:
     if not (SAFE_SHA.match(rev) or SAFE_BRANCH.match(rev)) or rev.startswith("-") or ".." in rev:
         raise HarnessError(f"Invalid revision '{rev}'.")

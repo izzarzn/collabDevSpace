@@ -1,7 +1,7 @@
 import {
   Button, ContentContainerHeader, Divider, Dropdown, HighlightedIcon, Icon, TextArea, type IDataItem, type TIconName,
 } from "@ceridianhcm/components";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useState, type ReactNode } from "react";
 import { api, artifactUrl, attachmentUrl, viewUrl } from "./api";
 import {
@@ -24,6 +24,7 @@ const STAGE_META: Record<string, { heading: string; icon: TIconName }> = {
   build: { heading: "Development", icon: "wrench" },
   quality: { heading: "Validation evidence", icon: "clipboardCircleCheck" },
   review: { heading: "AI review", icon: "sparkle" },
+  gate_preview: { heading: "UI preview", icon: "approval" },
   pull_request: { heading: "Pull request", icon: "merge" },
   gate_release: { heading: "Release approval", icon: "approval" },
   done: { heading: "Delivery summary", icon: "rocketship" },
@@ -412,6 +413,8 @@ function PullRequestPanel({ view }: { view: RunView }) {
 
 function DonePanel({ view, onPreview }: { view: RunView; onPreview: Preview }) {
   const done = view.run.status === "completed";
+  const [showPreview, setShowPreview] = useState(false);
+  const checkedSha = versionsOf(view.run.data.checks).filter((c) => c.status === "active" && c.passed).pop()?.sha;
   return (
     <div className="br-box-grid">
       <Box title="Status" wide>
@@ -423,11 +426,48 @@ function DonePanel({ view, onPreview }: { view: RunView; onPreview: Preview }) {
           <FileRow name="dev_report.md" url={viewUrl(view.run.id, "dev_report.md")} onPreview={onPreview} />
         </ul>
       </Box>
+      {done && (
+        <Box title="UI preview" wide>
+          <Button id="done-preview-toggle" size="small" variant="secondaryNeutral" startIcon="view"
+            label={showPreview ? "Hide preview" : "Show preview"} onClick={() => setShowPreview((s) => !s)} />
+          {showPreview && <UiPreview runId={view.run.id} sha={checkedSha} />}
+        </Box>
+      )}
     </div>
   );
 }
 
 // ------------------------------------------------------------ approval card
+
+/** The UI built from the checked commit, sandboxed: it cannot reach the dashboard's session or API. */
+function UiPreview({ runId, sha }: { runId: string; sha: string | undefined }) {
+  const info = useQuery({ queryKey: ["preview", runId, sha], queryFn: () => api.preview(runId), staleTime: 20 * 60_000 });
+  const [page, setPage] = useState<string | null>(null);
+  if (info.isPending) return <Muted>Loading the preview...</Muted>;
+  if (info.isError) return <InlineAlert tone="error">{(info.error as Error).message}</InlineAlert>;
+  const p = info.data;
+  if (!p.available || !p.url?.startsWith("/preview/") || !p.pages?.length) {
+    return <InlineAlert tone="warning">{p.reason ?? "No preview is available for this build."}</InlineAlert>;
+  }
+  const shown = page && p.pages.includes(page) ? page : p.entry ?? p.pages[0];
+  const src = p.url + shown.split("/").map(encodeURIComponent).join("/");
+  const options: IDataItem[] = p.pages.map((x) => ({ id: x, title: x }));
+  return (
+    <div className="br-preview">
+      <div className="br-stage__toolbar">
+        {p.pages.length > 1 && (
+          <div className="br-stage__toolbar-select">
+            <Dropdown id="preview-page" label="Page" options={options} value={options.find((o) => o.id === shown)} hideClearButton
+              noResultsText="No pages" onChange={(item) => item && setPage(item.id)} />
+          </div>
+        )}
+        <span className="evrCaptionText"><code>{p.root && p.root !== "." ? `${p.root}/` : ""}{shown}</code>{p.mocks ? <> · demo data for {p.mocks} API call{p.mocks === 1 ? "" : "s"}</> : null}</span>
+        <a className="evrHyperlink" href={src} target="_blank" rel="noopener noreferrer">Open in a new tab</a>
+      </div>
+      <iframe className="br-preview__frame" title="UI preview" src={src} sandbox="allow-scripts allow-forms allow-modals" referrerPolicy="no-referrer" />
+    </div>
+  );
+}
 
 export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
   const client = useQueryClient();
@@ -447,6 +487,7 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
   const isOwner = view.run.owner === me.name;
   const allowed = me.permissions.includes(permission) && isOwner;
   const { spec, plan, checks } = view.current;
+  const checkedSha = versionsOf(view.run.data.checks).filter((c) => c.status === "active" && c.passed).pop()?.sha;
 
   return (
     <section className="br-approval" aria-labelledby="approval-title">
@@ -459,13 +500,20 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
       {pending.stage === "gate_release" && (
         <p>{checks?.summary} {view.run.data.pull_request && <ExternalLink href={view.run.data.pull_request.url}>Pull request #{view.run.data.pull_request.number}</ExternalLink>}</p>
       )}
+      {stage?.preview && (
+        <>
+          <p className="evrBodyText2">Try the built UI. Approve to raise the pull request, or reject with what to change: the build runs again with your comments.</p>
+          <UiPreview runId={view.run.id} sha={checkedSha} />
+        </>
+      )}
       {allowed ? (
         <>
-          <TextArea id="approval-comment" label="Comment" value={comment} onChange={setComment} charLimit={2000} helpText="Required when you reject." />
+          <TextArea id="approval-comment" label="Comment" value={comment} onChange={setComment} charLimit={2000}
+            helpText={stage?.preview ? "Required when you reject: describe the changes you want." : "Required when you reject."} />
           {decide.isError && <InlineAlert tone="error" onDismiss={() => decide.reset()}>{(decide.error as Error).message}</InlineAlert>}
           <div className="br-inline-actions">
-            <Button id="approval-approve" variant="primary" startIcon="check" label="Approve" disabled={decide.isPending} onClick={() => decide.mutate("approve")} />
-            <Button id="approval-reject" variant="secondaryNeutral" startIcon="x" label="Reject" disabled={decide.isPending || !comment.trim()} onClick={() => decide.mutate("reject")} />
+            <Button id="approval-approve" variant="primary" startIcon="check" label={stage?.preview ? "Approve and raise PR" : "Approve"} disabled={decide.isPending} onClick={() => decide.mutate("approve")} />
+            <Button id="approval-reject" variant="secondaryNeutral" startIcon="x" label={stage?.preview ? "Request changes" : "Reject"} disabled={decide.isPending || !comment.trim()} onClick={() => decide.mutate("reject")} />
           </div>
         </>
       ) : (

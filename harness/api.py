@@ -27,6 +27,8 @@ from .mcp_server import create_mcp
 from .metrics import METRICS
 from .notify import Notifier
 from .pipeline import load_pipeline
+from .preview import HEADERS as PREVIEW_HEADERS
+from .preview import PreviewNotFound, PreviewServer
 from .policy import (
     EMAIL_PATTERN,
     MIN_PASSWORD_LENGTH,
@@ -45,7 +47,7 @@ from .projector import Projector
 from .run_store import VIEW_NAMES, RunStore, validate_filename
 from .store import Store
 from .teams import build_notifications
-from .workflow import MAX_ATTACHMENT_BYTES, Engine
+from .workflow import MAX_ATTACHMENT_BYTES, Engine, current
 
 log = logging.getLogger("buildroom.api")
 RUN_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
@@ -246,6 +248,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     mcp = create_mcp(engine, settings, run_store)
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
     teams = build_notifications(store, settings)
+    previews = PreviewServer(settings.workspaces_dir)
 
     def sync_all_runs() -> None:
         """Repair the JSONL mirror after a crash and rebuild missing views."""
@@ -482,6 +485,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if text is None:
             raise NotFound(f"Artifact '{name}' not found.")
         return _file_response(name, text, download)
+
+    @app.get("/api/runs/{run_id}/preview")
+    def preview_info(run_id: str, request: Request) -> Response:
+        """A short-lived link to the UI built from the checked commit, and the pages it has."""
+        run_id = run_for(request, run_id, action="preview the build")
+        run = store.get_run(run_id)
+        info = previews.info(run, current(run["data"], "checks"))
+        return JSONResponse(info, headers={"Cache-Control": "no-store"})
+
+    @app.get("/preview/{token}/{path:path}")
+    def preview_file(token: str, path: str) -> Response:
+        """Preview files: no bearer token (iframes cannot send one); the link itself is the short-lived grant."""
+        try:
+            data, media_type = previews.file(token, path)
+        except PreviewNotFound as e:
+            raise NotFound(str(e)) from None
+        return Response(data, media_type=media_type, headers=PREVIEW_HEADERS)
 
     @app.post("/api/runs/{run_id}/reproject")
     def reproject(run_id: str, request: Request) -> dict[str, Any]:

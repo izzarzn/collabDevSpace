@@ -8,7 +8,8 @@ on `<feature_dir>/tasks.md` (see copilot-instructions for how), with the Build R
 
 1. Call `get_run`. Its `context` has the acceptance criteria, the plan (with `tasks_path`), the conventions and
    the commands. Read `<feature_dir>/tasks.md`; do not re-read spec.md and plan.md unless something is unclear.
-   If `next_step` contains reviewer feedback, fix exactly that first.
+   If `next_step` contains feedback (from the review or a rejected UI preview), fix exactly that first, with a
+   test where it changes behaviour, and commit it as `[<run-id>] fix: <short summary of the feedback>`.
 2. Switch to the run's branch: `git fetch origin`, then `git switch <branch>` if it exists, otherwise
    `git switch -c <branch> origin/<base_branch>`. Never work on the base branch.
 3. `implement` may stop to ask about incomplete checklists: do not ask. A human approved the spec and plan.
@@ -32,7 +33,16 @@ on `<feature_dir>/tasks.md` (see copilot-instructions for how), with the Build R
 7. Push the branch: `git push -u origin <branch>` (never force-push, never push the base branch).
 8. Call `advance_stage` with `from_stage='build'` and a summary of what changed.
 
-If the spec and plan did not change and the run branch already has a commit for every task, do not rebuild:
-check that the tasks are marked `[X]`, then advance.
+If the spec and plan did not change, the run branch already has a commit for every task and `next_step` has no
+feedback to address, do not rebuild: check that the tasks are marked `[X]`, then advance.
+UI builds: the dashboard preview serves the built folder (`dist/<app>/browser`, `dist`, `build`, `out`) of the
+checked commit, rewrites `<base href>` and falls back to `index.html` for client-side routes, so Angular/React
+routing works as is. It has no backend: when the feature calls APIs or needs a login, add or update
+`.buildroom/preview.json` with synthetic demo data so the screen shows realistic content (e.g. a dashboard with
+filled cards, charts and tables, plus an empty and an error state where the spec asks for them):
+`{"entry": "/my-feature", "routes": ["/my-feature"], "storage": {"localStorage": {"<auth key>": "demo"}},
+"mocks": [{"method": "GET", "url": "*/api/things*", "status": 200, "delay_ms": 300, "body": [...]}]}`.
+Mock `url` is a glob matched against the request URL; `storage` seeds the in-memory browser storage (use it to
+pass an auth guard). Never put real data, tokens or hosts in it.
 
 Keep the change small and focused on the acceptance criteria. Do not refactor unrelated code.

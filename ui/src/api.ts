@@ -4,6 +4,7 @@ import type {
   DiscussionKind,
   Me,
   Pipeline,
+  PreviewInfo,
   RunSummary,
   RunView,
   StartRunInput,
@@ -121,6 +122,7 @@ export const api = {
   pipeline: () => request<Pipeline>("/api/pipeline"),
   runs: () => request<RunSummary[]>("/api/runs"),
   run: (id: string) => request<RunView>(runPath(id)),
+  preview: (id: string) => request<PreviewInfo>(`${runPath(id)}/preview`),
   startRun: (body: StartRunInput) => post<RunSummary>("/api/runs", body),
   upload: async (id: string, file: File) =>
     post<AttachmentMeta>(`${runPath(id)}/attachments`, { name: file.name, content_base64: await toBase64(file) }),

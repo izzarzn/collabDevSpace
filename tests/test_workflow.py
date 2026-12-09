@@ -39,6 +39,13 @@ def pass_spec_gate(engine, people, run_id):
         engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
 
 
+def pass_preview_gate(engine, people, run_id):
+    """Approve the UI preview gate when the pipeline has one."""
+    run = engine.store.get_run(run_id)
+    if engine.pipeline.stage(run["current_stage"]).preview:
+        engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
+
+
 def to_gate_plan(engine, people, run_id):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "intake")
@@ -73,6 +80,7 @@ def test_happy_path_reaches_done(engine, people):
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
+    pass_preview_gate(engine, people, run_id)
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
     release = engine.store.pending_approval(run_id)
@@ -169,6 +177,7 @@ def test_release_gate_needs_release_permission(engine, people):
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
+    pass_preview_gate(engine, people, run_id)
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
     gate_only = Member(name="asha", role="builder", kind="human",
@@ -230,6 +239,7 @@ def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
+    pass_preview_gate(engine, people, run_id)
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
 
     engine.request_change(people["priya"], run_id, "Also show pending requests")
@@ -328,6 +338,26 @@ def test_agent_view_returns_only_what_the_stage_needs(engine, people):
     assert len(str(status)) < len(str(stage)) < len(str(full))
     with pytest.raises(HarnessError, match="detail"):
         engine.agent_view(run_id, "everything")
+
+
+def test_agent_view_stage_context_reads_the_active_checks_version(engine, people):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id)
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
+    agent = people["asha_agent"]
+    engine.advance(agent, run_id, "build")
+    engine.record_checks(agent, run_id, "def5678", PASS)
+    engine.advance(agent, run_id, "quality")
+
+    for stage_id in ("review", "pull_request"):
+        if stage_id == "pull_request":
+            engine.submit_review(agent, run_id, REVIEW_OK, [])
+            engine.advance(agent, run_id, "review")
+            pass_preview_gate(engine, people, run_id)
+        context = engine.agent_view(run_id)["context"]
+        assert engine.store.get_run(run_id)["current_stage"] == stage_id
+        assert context["checks"] == {"sha": "def5678", "passed": True, "summary": context["checks"]["summary"],
+                                     "failed_attempts": 0}
 
 
 def test_check_results_for_agents_are_compact_and_the_event_stays_log_free(engine, people):
