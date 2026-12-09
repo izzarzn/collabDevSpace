@@ -55,6 +55,27 @@ def test_angular_build_is_found_and_spa_routes_fall_back(angular_ws):
     assert server.file(token, "main.js")[1].startswith("text/javascript")
 
 
+def test_static_apps_in_several_folders_are_all_listed(tmp_path):
+    ws = tmp_path / "br-2"
+    for app in ("home-dashboard", "leave-calendar"):
+        (ws / app).mkdir(parents=True)
+        (ws / app / "index.html").write_text(f'<html><head><link href="styles.css"></head><body>{app}</body></html>')
+        (ws / app / "styles.css").write_text("body{}")
+    (ws / "tests").mkdir()
+    (ws / "tests" / "fixture.html").write_text("<html>test fixture</html>")
+    git(ws, "init", "-q")
+    git(ws, "-c", "user.email=t@example.com", "-c", "user.name=t", "add", "-A")
+    git(ws, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "apps")
+    server, info, token = open_preview(ws, git(ws, "rev-parse", "HEAD"))
+    assert info["root"] == "."
+    assert info["pages"] == ["home-dashboard/index.html", "leave-calendar/index.html"]
+    assert info["entry"] == "home-dashboard/index.html"
+
+    text = server.file(token, "leave-calendar/index.html")[0].decode()
+    assert f'<base href="/preview/{token}/leave-calendar/">' in text
+    assert server.file(token, "leave-calendar/styles.css")[1].startswith("text/css")
+
+
 def test_refuses_traversal_dotfiles_and_missing_assets(angular_ws):
     ws, sha = angular_ws
     server, _, token = open_preview(ws, sha)

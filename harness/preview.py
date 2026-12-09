@@ -30,6 +30,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 from .repo import head_sha
 
@@ -152,12 +153,13 @@ def _inside(base: Path, rel: str) -> Path | None:
 
 
 def _find_root(workspace: Path) -> Path | None:
-    """The build folder: the shallowest index.html under the usual output folders (newest wins on ties)."""
+    """The build folder: the shallowest index.html under the usual output folders (newest wins on ties).
+    Without a build folder the repo root is used, so static pages in several app folders are all listed."""
     for name in ROOT_CANDIDATES:
         top = workspace if name == "." else workspace / name
         if not top.is_dir():
             continue
-        if (top / "index.html").is_file() and name != ".":
+        if (top / "index.html").is_file():
             return top
         found: list[tuple[int, float, Path]] = []
         for depth_glob in ("*/index.html", "*/*/index.html"):
@@ -169,9 +171,7 @@ def _find_root(workspace: Path) -> Path | None:
             if found:
                 break
         if found:
-            return sorted(found)[0][2]
-        if name == "." and (top / "index.html").is_file():
-            return top
+            return workspace if name == "." else sorted(found)[0][2]
     return None
 
 
@@ -186,10 +186,21 @@ def _pages(root: Path, config: dict[str, Any]) -> list[str]:
     return pages
 
 
+# Scales fixed-width pages (e.g. a 1440px design) down to the frame width; only vertical scrolling remains.
+FIT_STYLE = "<style>html{overflow-x:hidden!important}</style>"
+FIT_SCRIPT = """(function(){var d=document.documentElement,t=0;
+function fit(){d.style.zoom="";var b=document.body,w=Math.max(d.scrollWidth,b?b.scrollWidth:0),c=d.clientWidth;
+if(c&&w>c+1)d.style.zoom=String(c/w)}
+function later(){clearTimeout(t);t=setTimeout(fit,100)}
+addEventListener("load",fit);addEventListener("resize",later);
+document.addEventListener("DOMContentLoaded",function(){fit();
+new MutationObserver(later).observe(document.body,{childList:true,subtree:true})})})();"""
+
+
 def _inject(html: str, base_href: str, config: dict[str, Any]) -> str:
     payload = json.dumps({"storage": config.get("storage", {}), "mocks": config.get("mocks", [])})
     payload = payload.replace("<", "\\u003c").replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
-    head = f'<base href="{base_href}"><script>{SHIM % payload}</script>'
+    head = f'<base href="{base_href}">{FIT_STYLE}<script>{SHIM % payload}</script><script>{FIT_SCRIPT}</script>'
     html = BASE_TAG.sub("", html)
     match = HEAD_TAG.search(html)
     if match:
@@ -226,7 +237,7 @@ class PreviewServer:
                         "reason": "No built UI found (no index.html in dist, build or out). Make sure the "
                                   "repo has a build script, or set \"root\" in " + CONFIG_PATH + "."}
         pages = _pages(root, config)
-        entry = (config.get("entry") or "").strip("/") or "index.html"
+        entry = (config.get("entry") or "").strip("/") or ("index.html" if "index.html" in pages or not pages else pages[0])
         token = secrets.token_urlsafe(24)
         now = time.time()
         with self._lock:
@@ -275,5 +286,8 @@ class PreviewServer:
         data = target.read_bytes()
         if suffix in (".html", ".htm"):
             html = data.decode("utf-8", errors="replace")
-            data = _inject(html, f"/preview/{token}/", link.config).encode("utf-8")
+            folder = target.parent.relative_to(link.root).as_posix()
+            # Apps that set <base href> expect the build root; plain pages resolve links from their own folder.
+            sub = "" if folder == "." or BASE_TAG.search(html) else quote(folder) + "/"
+            data = _inject(html, f"/preview/{token}/{sub}", link.config).encode("utf-8")
         return data, media_type

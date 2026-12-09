@@ -413,6 +413,8 @@ function PullRequestPanel({ view }: { view: RunView }) {
 
 function DonePanel({ view, onPreview }: { view: RunView; onPreview: Preview }) {
   const done = view.run.status === "completed";
+  const [showPreview, setShowPreview] = useState(false);
+  const checkedSha = versionsOf(view.run.data.checks).filter((c) => c.status === "active" && c.passed).pop()?.sha;
   return (
     <div className="br-box-grid">
       <Box title="Status" wide>
@@ -424,6 +426,13 @@ function DonePanel({ view, onPreview }: { view: RunView; onPreview: Preview }) {
           <FileRow name="dev_report.md" url={viewUrl(view.run.id, "dev_report.md")} onPreview={onPreview} />
         </ul>
       </Box>
+      {done && (
+        <Box title="UI preview" wide>
+          <Button id="done-preview-toggle" size="small" variant="secondaryNeutral" startIcon="view"
+            label={showPreview ? "Hide preview" : "Show preview"} onClick={() => setShowPreview((s) => !s)} />
+          {showPreview && <UiPreview runId={view.run.id} sha={checkedSha} />}
+        </Box>
+      )}
     </div>
   );
 }
@@ -452,7 +461,7 @@ function UiPreview({ runId, sha }: { runId: string; sha: string | undefined }) {
               noResultsText="No pages" onChange={(item) => item && setPage(item.id)} />
           </div>
         )}
-        <span className="evrCaptionText">Commit <code>{p.sha?.slice(0, 7)}</code>{p.root && p.root !== "." ? <> · <code>{p.root}/</code></> : null}{p.mocks ? <> · demo data for {p.mocks} API call{p.mocks === 1 ? "" : "s"}</> : null}</span>
+        <span className="evrCaptionText"><code>{p.root && p.root !== "." ? `${p.root}/` : ""}{shown}</code>{p.mocks ? <> · demo data for {p.mocks} API call{p.mocks === 1 ? "" : "s"}</> : null}</span>
         <a className="evrHyperlink" href={src} target="_blank" rel="noopener noreferrer">Open in a new tab</a>
       </div>
       <iframe className="br-preview__frame" title="UI preview" src={src} sandbox="allow-scripts allow-forms allow-modals" referrerPolicy="no-referrer" />
