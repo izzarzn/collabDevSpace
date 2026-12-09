@@ -10,6 +10,7 @@ from typing import Any
 from .checks import compact_results
 from .checks import compact_event
 from .config import Settings
+from .metrics import METRICS
 from .notify import Notifier
 from .pipeline import Pipeline, StageDef
 from .policy import HarnessError, Member, PermissionDenied, mask_secrets
@@ -25,10 +26,10 @@ DETAILS = ("status", "stage", "full")
 STAGE_CONTEXT: dict[str, tuple[str, ...]] = {
     "intake": ("idea", "inputs"),
     "repo_scan": ("idea", "reference_repos"),
-    "scope": ("idea", "inputs", "stack", "conventions", "scope"),
-    "spec": ("idea", "inputs", "conventions", "scope", "spec", "change_requests"),
-    "plan": ("conventions", "commands", "spec", "plan", "reference_repos"),
-    "build": ("conventions", "commands", "spec", "plan", "reference_repos"),
+    "scope": ("idea", "inputs", "stack", "conventions", "scope", "feature_context"),
+    "spec": ("idea", "inputs", "conventions", "scope", "spec", "change_requests", "feature_context"),
+    "plan": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos"),
+    "build": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos"),
     "quality": ("commands", "checks"),
     "review": ("conventions", "spec", "plan", "checks"),
     "pull_request": ("spec", "plan", "scope", "checks", "pull_request"),
@@ -45,6 +46,9 @@ TEXT_TYPES = {".md", ".txt", ".json", ".csv", ".yaml", ".yml", ".log", ".feature
 BINARY_TYPES = {".pdf": (b"%PDF-",), ".docx": (b"PK\x03\x04",), ".xlsx": (b"PK\x03\x04",),
                 ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",)}
 _REQUIREMENT_KIND = {"spec": "spec", "plan": "plan", "checks_passed": "checks", "review_passed": "review"}
+GRAPH_SOURCES = ("graph", "mixed", "cache")
+MAX_CONTEXT_FILES = 15
+MAX_INSPECTED_FILES = 40
 
 
 def _slug(text: str) -> str:
@@ -338,6 +342,8 @@ class Engine:
             "checks": lambda: {k: checks.get(k) for k in ("sha", "passed", "summary", "failed_attempts")}
             if checks else None,
             "pull_request": lambda: data.get("pull_request"),
+            "feature_context": lambda: {k: v for k, v in data["feature_context"].items() if k != "metrics"}
+            if data.get("feature_context") else None,
         }
         context = {key: available[key]() for key in STAGE_CONTEXT.get(stage_id, ())}
         return {k: v for k, v in context.items() if v}
@@ -391,6 +397,14 @@ class Engine:
         if feedback:
             parts.append("Reviewer feedback to address: " + " | ".join(f["comment"] or "(no comment)" for f in feedback))
         parts += [hints[m] for m in missing]
+        if stage.id == "repo_scan" and data.get("repo_profile") and not data.get("feature_context"):
+            parts.append("Before reading source files, call retrieve_feature_context, open only the returned line "
+                         "ranges to confirm them, then call save_feature_context (search as before if the graph "
+                         "is unavailable).")
+        if data.get("feature_context") and "feature_context" in STAGE_CONTEXT.get(stage.id, ()):
+            parts.append("context.feature_context lists the relevant files, symbols and tests confirmed at base "
+                         f"{data['feature_context'].get('base_sha', '')[:7]}: start there and search only for "
+                         "what it lacks.")
         if not missing:
             parts.append(f"Requirements met. Call advance_stage with from_stage='{stage.id}'.")
         return " ".join(parts)
@@ -447,12 +461,30 @@ class Engine:
             duration = _ms_since(run["data"].get("stage_entered_at"))
             if duration is not None:
                 payload["duration_ms"] = duration  # time in the stage, including waits for approval or resume
+            self._feature_context_metrics(run, from_stage, duration, payload)
             self._event(conn, run, "stage_completed", member, payload)
             nxt = self.pipeline.next_stage(from_stage)
             self._enter_stage(conn, run, nxt, member, notifications)
             self.store.update_run(conn, run)
         self._send(notifications)
         return {"current_stage": run["current_stage"], "status": run["status"], "next_step": self.guidance(run)}
+
+    @staticmethod
+    def _feature_context_metrics(run: dict[str, Any], from_stage: str, duration: int | None,
+                                 payload: dict[str, Any]) -> None:
+        """Repo Scout time with and without the graph, and how often later stages got a ready context."""
+        context = run["data"].get("feature_context")
+        if from_stage == "repo_scan":
+            payload["feature_context_source"] = context["source"] if context else "none"
+            if duration is not None:
+                with_graph = bool(context) and context["source"] in GRAPH_SOURCES
+                METRICS.observe_ms("repo_scan.with_graph" if with_graph else "repo_scan.without_graph", duration)
+        elif "feature_context" in STAGE_CONTEXT.get(from_stage, ()):
+            reuse = run["data"].setdefault("context_reuse", {"stages": 0, "with_context": 0})
+            reuse["stages"] += 1
+            reuse["with_context"] += int(bool(context))
+            METRICS.incr("feature_context.stage_with_context" if context else "feature_context.stage_without_context")
+            payload["feature_context_used"] = bool(context)
 
     def _enter_stage(self, conn, run: dict[str, Any], stage: StageDef, actor: Member | str, notifications: list) -> None:
         run["current_stage"] = stage.id
@@ -720,6 +752,100 @@ class Engine:
             run["data"]["repo_profile"]["conventions"] = summary[:4000]
             self._event(conn, run, "conventions_recorded", member, {"summary": summary[:4000]})
             self.store.update_run(conn, run)
+
+    # ----------------------------------------------------- feature context
+    def feature_context_run(self, run_id: str) -> dict[str, Any]:
+        """The run, checked to be in the repo scan after scan_repo (the graph needs the checked-out base commit)."""
+        run = self.store.get_run(run_id)
+        if not run:
+            raise HarnessError(f"Unknown run '{run_id}'.")
+        self._require_stage(run, "repo_profile")
+        if not (run["data"].get("repo_profile") or {}).get("base_sha"):
+            raise HarnessError("Call scan_repo first.")
+        return run
+
+    def record_feature_candidate(self, member: Member, run_id: str, context: dict[str, Any] | None,
+                                 graph: dict[str, Any]) -> None:
+        """Keep the graph's verified answer until the Repo Scout confirms it with save_feature_context."""
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            self._require_stage(run, "repo_profile")
+            base_sha = run["data"]["repo_profile"]["base_sha"]
+            if graph["status"] != "reused":  # a repeated call keeps the original answer and its graph status
+                run["data"]["feature_context_candidate"] = {"base_sha": base_sha, "graph": graph,
+                                                             **({"context": context} if context else {})}
+            payload = {k: graph[k] for k in ("status", "reason", "latency_ms", "files_discovered", "files_verified",
+                                             "symbols_discovered", "symbols_verified", "reused_from") if k in graph}
+            self._event(conn, run, "feature_context_retrieved", member, payload)
+            self.store.update_run(conn, run)
+        METRICS.incr(f"graph.status.{graph['status']}")
+        METRICS.incr("feature_context.files_discovered", int(graph.get("files_discovered", 0)))
+
+    def save_feature_context(self, member: Member, run_id: str, relevant: list[dict[str, str]], inspected: list[str],
+                             notes: str = "") -> dict[str, Any]:
+        """The confirmed context later stages reuse. Graph entries keep their symbols, tests and links; files the
+        Repo Scout found by search are added as they are. Paths must already exist (checked by the caller)."""
+        if not 1 <= len(relevant) <= MAX_CONTEXT_FILES:
+            raise HarnessError(f"List 1-{MAX_CONTEXT_FILES} relevant files.")
+        if len(inspected) > MAX_INSPECTED_FILES:
+            raise HarnessError(f"List at most {MAX_INSPECTED_FILES} inspected files.")
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            self._require_stage(run, "repo_profile")
+            data = run["data"]
+            base_sha = (data.get("repo_profile") or {}).get("base_sha")
+            if not base_sha:
+                raise HarnessError("Call scan_repo first.")
+            candidate = data.get("feature_context_candidate") or {}
+            graph = candidate.get("graph", {}) if candidate.get("base_sha") == base_sha else {}
+            found = candidate.get("context", {}) if graph else {}
+            by_file = {f["file"]: f for f in found.get("files", [])}
+            files: list[dict[str, Any]] = []
+            for item in relevant:
+                path = validate_repo_path(item["path"]).removeprefix("./")
+                if any(f["file"] == path for f in files):
+                    continue
+                why = [w for w in [item.get("why", "").strip()[:200]] if w]
+                if path in by_file:
+                    entry = {**by_file[path], "source": "graph"}
+                    entry["why"] = (why + entry.get("why", []))[:2]
+                else:
+                    entry = {"file": path, "source": "search", "why": why}
+                files.append({k: v for k, v in entry.items() if v})
+            keep = {f["file"] for f in files}
+            sources = {f["source"] for f in files}
+            source = "mixed" if len(sources) > 1 else sources.pop()
+            if source == "graph" and graph.get("status") == "cache":
+                source = "cache"
+            inspected_files = sorted({validate_repo_path(p).removeprefix("./") for p in inspected})
+            context: dict[str, Any] = {
+                "base_sha": base_sha, "source": source, "files": files,
+                "tests": [t for t in found.get("tests", []) if t["file"] in keep],
+                "endpoints": [e for e in found.get("endpoints", []) if e["file"] in keep],
+                "links": [link for link in found.get("links", []) if link["file"] in keep],
+                "notes": notes.strip()[:1500],
+            }
+            context = {k: v for k, v in context.items() if v}
+            context["metrics"] = {
+                "graph_status": graph.get("status", "not_used"),
+                "graph_latency_ms": graph.get("latency_ms", 0),
+                "files_discovered": graph.get("files_discovered", 0),
+                "files_verified": graph.get("files_verified", 0),
+                "files_inspected": len(inspected_files),
+                "files_relevant": len(files),
+                "time_to_context_ms": _ms_since(data.get("stage_entered_at")),
+            }
+            data["feature_context"] = context
+            self._event(conn, run, "feature_context_recorded", member,
+                        {"source": source, "files": sorted(keep), "inspected": inspected_files[:MAX_INSPECTED_FILES],
+                         **context["metrics"]})
+            self.store.update_run(conn, run)
+        METRICS.incr("feature_context.files_inspected", len(inspected_files))
+        METRICS.incr("feature_context.files_relevant", len(files))
+        if context["metrics"]["time_to_context_ms"] is not None:
+            METRICS.observe_ms(f"repo_scan.time_to_context.{'graph' if source in GRAPH_SOURCES else 'search'}",
+                               context["metrics"]["time_to_context_ms"])
+        return context
 
     def assess(self, member: Member, run_id: str, checklist: dict[str, bool], questions: list[Question]) -> dict[str, Any]:
         with self.store.tx() as conn:

@@ -23,6 +23,8 @@ const DESCRIBE: Record<string, (p: Record<string, any>) => string> = {
   stage_completed: (p) => `stage completed${p.summary ? `: ${p.summary}` : ""}`,
   repo_scanned: (p) => `repo scanned: ${(p.stack ?? []).join(", ")}`,
   conventions_recorded: () => "repo conventions recorded",
+  feature_context_retrieved: (p) => `Knowledge Graph: ${p.status}${p.files_verified != null ? `, ${p.files_verified} files verified` : ""}${p.reason ? ` (${p.reason})` : ""}`,
+  feature_context_recorded: (p) => `feature context recorded from ${p.source}: ${p.files?.length ?? 0} files, ${p.files_inspected} inspected`,
   scope_assessed: (p) => `scope check: ${p.decision}`,
   clarifications_recorded: () => "clarifications recorded",
   spec_submitted: (p) => `spec submitted (${p.acceptance_criteria?.length ?? 0} criteria)`,

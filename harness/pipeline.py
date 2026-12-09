@@ -19,7 +19,7 @@ CHECKLIST_ITEMS = ("who", "what", "where", "data", "rules", "done", "size")
 HARNESS_TOOLS = (
     "start_run", "get_run", "list_runs", "scan_repo", "save_conventions", "assess_scope", "record_clarifications",
     "submit_spec", "submit_plan", "advance_stage", "wait_for_approval", "run_quality_checks", "submit_review",
-    "record_pull_request", "log_progress", "escalate",
+    "record_pull_request", "log_progress", "escalate", "retrieve_feature_context", "save_feature_context",
 )
 SPECKIT_COMMANDS = ("constitution", "specify", "clarify", "plan", "tasks", "analyze", "checklist", "implement")
 

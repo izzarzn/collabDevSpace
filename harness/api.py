@@ -379,11 +379,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def metrics(request: Request) -> dict[str, Any]:
         engine._require(member_of(request), "view", "view metrics")
         cache = run_store.cache_stats()
+        served = METRICS.counter("feature_context.stage_with_context")
+        stages = served + METRICS.counter("feature_context.stage_without_context")
         return {**METRICS.snapshot(), "gauges": {
             "stream_subscribers": broadcaster.subscribers(),
             "projector_tracked_runs": projector.tracked_runs(),
             "event_cache_runs": cache["runs"],
             "event_cache_events": cache["events"],
+            # Share of scope/spec/plan/build stages that got a ready feature_context instead of searching the repo.
+            "context_reuse_rate": round(served / stages, 3) if stages else None,
         }}
 
     @app.get("/api/pipeline")

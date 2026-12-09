@@ -97,6 +97,7 @@ reports:
 | `escalate` | always, unmetered | Unsafe request, `spec_kit` missing, or stuck |
 | `wait_for_approval` | always, unmetered | `status == waiting_approval` |
 | `scan_repo`, `save_conventions` | `repo_scan` | Once each |
+| `retrieve_feature_context`, `save_feature_context` | `repo_scan` | Once each, after `scan_repo` and before reading source files (see below) |
 | `assess_scope`, `record_clarifications` | `scope` | Each question round |
 | `submit_spec` | `spec` | After `/speckit.specify` (+ `/speckit.clarify`) |
 | `submit_plan` | `plan` | After `/speckit.plan` → `/speckit.tasks` → `/speckit.analyze` |
@@ -129,6 +130,52 @@ reports:
 Shared rules (in `.github/copilot-instructions.md`):
 - If a server is unavailable (no VPN, auth error), continue without it, say so, and don't retry more than once.
 - Before any outward write, check whether it already exists. The AIDLC calls this a "receipt".
+
+### Repository Knowledge Graph (feature context)
+
+Optional. Set `BUILDROOM_KG_COMMAND` to the stdio command of the Knowledge Graph MCP server (`repo-kg-mcp`),
+as a JSON array, e.g. `["uv", "run", "--system-certs", "--directory", "C:/kg", "repo-kg-mcp"]`. The harness
+adds `--repo <run workspace> --db <data/cache/kg/<repo hash>.db>`, so one graph per repo is shared by all runs
+and indexed incrementally between commits. Only `UV_*` and certificate variables are passed to it, never tokens.
+`BUILDROOM_KG_TIMEOUT` (seconds, default 120) caps one lookup, including the first index.
+
+```mermaid
+flowchart LR
+  scan[scan_repo: clone base_sha] --> r[retrieve_feature_context]
+  r -->|status ok| v[verify paths and symbol lines<br/>against the checkout]
+  r -->|disabled / stale / unavailable| s[Repo Scout searches as before]
+  v --> c[Repo Scout opens only the<br/>returned line ranges]
+  c --> save[save_feature_context]
+  s --> save
+  save --> ctx[context.feature_context for<br/>scope, spec, plan, build]
+  save --> cache[(cache: repo + base_sha + idea)]
+  cache -.-> r
+```
+
+- **Graph first, source is the truth.** `retrieve_feature_context` calls `get_index_status`,
+  `retrieve_feature_context` and, for the top 3 code symbols, `get_dependencies` and `get_callers`. Every
+  returned file must exist in the run's checkout, and every symbol's name must appear at its line range, or it
+  is dropped. If the graph is not at the run's `base_sha`, or fewer than half of its symbols match the source,
+  the status is `stale` and nothing from the graph is used.
+- **Fallback.** `disabled` (no command), `stale` or `unavailable` (error or timeout) never fail the stage: the
+  Repo Scout finds the files with search, as before, and records them with `save_feature_context`.
+- **Confirmation.** `save_feature_context` takes the files that matter (`relevant_files`) and the files the
+  scout actually opened (`inspected_files`). Paths must exist at the scanned commit. Only the confirmed context
+  reaches later stages; graph tests, endpoints and links are kept only for confirmed files.
+- **No repeated scanning.** A second `retrieve_feature_context` in the same run returns the stored answer
+  (`reused`). A new run with the same idea on the same commit gets the confirmed context from the cache (`cache`).
+  `get_run` serves it as `context.feature_context` to the Scoper, Planner and Builder, and `next_step` tells
+  them to start there.
+- **Audit.** Events `feature_context_retrieved` (graph status, reason, latency, files found/verified) and
+  `feature_context_recorded` (source, files, inspected files, metrics). `stage_completed` for `repo_scan` has
+  `feature_context_source`; for scope/spec/plan/build it has `feature_context_used`.
+- **Metrics** (`/api/metrics`): `repo_scan.with_graph` / `repo_scan.without_graph` (Repo Scout stage time),
+  `repo_scan.time_to_context.graph|search`, `graph.session` and `graph.mcp.<tool>` (graph latency),
+  `graph.status.<status>`, counters `feature_context.files_discovered`, `.files_inspected`, `.files_relevant`,
+  and the gauge `context_reuse_rate` (share of scope/spec/plan/build stages that got a ready context).
+  `cache.feature_context.hit|miss` counts cross-run reuse. Each run also keeps `data.feature_context.metrics`
+  and `data.context_reuse`.
+- Gates, budgets (repo_scan stays 15), retry limits and the other agents are unchanged.
 
 ## 5. Budgets and stop rules
 

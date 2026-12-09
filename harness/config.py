@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -17,6 +19,19 @@ def _clean_url(value: str | None) -> str | None:
     value = value.strip().strip("'\"")
     link = re.search(r"\]\((https://[^)\s]+)\)", value)
     return link.group(1) if link else value
+
+
+def _command(value: str | None) -> tuple[str, ...]:
+    """A command line as a JSON array (recommended on Windows) or a shell-style string."""
+    value = (value or "").strip()
+    if not value:
+        return ()
+    if value.startswith("["):
+        parts = json.loads(value)
+        if not isinstance(parts, list) or not all(isinstance(p, str) and p for p in parts):
+            raise ValueError("BUILDROOM_KG_COMMAND must be a JSON array of non-empty strings.")
+        return tuple(parts)
+    return tuple(shlex.split(value))
 
 
 @dataclass(frozen=True)
@@ -33,10 +48,17 @@ class Settings:
     teams_channel_url: str | None = None
     signup_role: str = "builder"
     signup_domains: tuple[str, ...] = ()  # empty: any email domain may sign up
+    # Repository Knowledge Graph MCP server (stdio), e.g. ["repo-kg-mcp"]. Empty = off: Repo Scout uses search.
+    kg_command: tuple[str, ...] = ()
+    kg_timeout_seconds: int = 120
 
     @property
     def db_path(self) -> Path:
         return self.data_dir / "buildroom.db"
+
+    @property
+    def cache_dir(self) -> Path:
+        return self.data_dir / "cache"
 
     @property
     def workspaces_dir(self) -> Path:
@@ -66,6 +88,8 @@ def load_settings() -> Settings:
         signup_role=os.getenv("BUILDROOM_SIGNUP_ROLE") or "builder",
         signup_domains=tuple(d.strip().lower().lstrip("@") for d in
                              (os.getenv("BUILDROOM_SIGNUP_DOMAINS") or "").split(",") if d.strip()),
+        kg_command=_command(os.getenv("BUILDROOM_KG_COMMAND")),
+        kg_timeout_seconds=int(os.getenv("BUILDROOM_KG_TIMEOUT") or 120),
     )
 
 
