@@ -7,7 +7,7 @@ import { api, artifactUrl, attachmentUrl, viewUrl } from "./api";
 import {
   Badge, ExternalLink, FileRow, formatDate, formatDuration, formatSize, InlineAlert, type Tone,
 } from "./components";
-import type { Me, RunEvent, RunView, StageView, VersionedEntry } from "./types";
+import type { Me, RepoInput, RunEvent, RunView, StageView, VersionedEntry } from "./types";
 
 export type Preview = (name: string, url: string) => void;
 
@@ -122,13 +122,21 @@ function ContextItem({ icon, children }: { icon: TIconName; children: ReactNode 
 function IntakePanel({ view, onPreview }: { view: RunView; onPreview: Preview }) {
   const run = view.run;
   const inputs = run.data.inputs;
-  const repos = inputs?.repos?.length ? inputs.repos : [{ url: run.repo_url, branch: run.base_branch }];
+  const repos: RepoInput[] = inputs?.repos?.length ? inputs.repos : [{ url: run.repo_url, branch: run.base_branch, role: "target" }];
   return (
     <div className="br-box-grid">
       <Box title="Problem statement" wide><p className="br-prewrap">{run.idea}</p></Box>
       <Box title="Repositories">
         <ul className="br-context-list">
-          {repos.map((r) => <ContextItem key={r.url} icon="branch"><ExternalLink href={r.url}>{r.url.replace(/^https:\/\//, "")}</ExternalLink><span className="evrCaptionText">@{r.branch}</span></ContextItem>)}
+          {repos.map((r, i) => {
+            const isTarget = r.role ? r.role === "target" : i === 0;
+            return (
+              <ContextItem key={r.url} icon={isTarget ? "merge" : "branch"}>
+                <Badge tone={isTarget ? "success" : "neutral"} label={isTarget ? "Target" : "Reference"} />
+                <ExternalLink href={r.url}>{r.url.replace(/^https:\/\//, "")}</ExternalLink><span className="evrCaptionText">@{r.branch}</span>
+              </ContextItem>
+            );
+          })}
         </ul>
       </Box>
       <Box title="Jira tickets">

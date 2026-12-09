@@ -25,11 +25,11 @@ DETAILS = ("status", "stage", "full")
 # What each stage's agent needs from the run. Everything else stays out of the agent's context.
 STAGE_CONTEXT: dict[str, tuple[str, ...]] = {
     "intake": ("idea", "inputs"),
-    "repo_scan": ("idea",),
+    "repo_scan": ("idea", "reference_repos"),
     "scope": ("idea", "inputs", "stack", "conventions", "scope", "feature_context"),
     "spec": ("idea", "inputs", "conventions", "scope", "spec", "change_requests", "feature_context"),
-    "plan": ("conventions", "commands", "spec", "plan", "feature_context"),
-    "build": ("conventions", "commands", "spec", "plan", "feature_context"),
+    "plan": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos"),
+    "build": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos"),
     "quality": ("commands", "checks"),
     "review": ("conventions", "spec", "plan", "checks"),
     "pull_request": ("spec", "plan", "scope", "checks", "pull_request"),
@@ -336,6 +336,9 @@ class Engine:
             "plan": lambda: data.get("plan"),
             "change_requests": lambda: [c["text"] for c in data.get("change_requests", []) if c["status"] == "open"],
             "inputs": lambda: data.get("inputs"),
+            # Read-only code to learn from; changes and the pull request go to the target repo only.
+            "reference_repos": lambda: [r for r in (data.get("inputs") or {}).get("repos", [])
+                                        if r.get("role") == "reference"],
             "checks": lambda: {k: checks.get(k) for k in ("sha", "passed", "summary", "failed_attempts")}
             if checks else None,
             "pull_request": lambda: data.get("pull_request"),
@@ -620,6 +623,10 @@ class Engine:
             raise HarnessError(f"kind must be one of {', '.join(DISCUSSION_KINDS)}.")
         if not (1 <= len(text) <= 2000):
             raise HarnessError("Write 1-2000 characters.")
+        if kind == "suggestion":
+            owner = (self.store.get_run(run_id) or {}).get("owner")
+            if member.name == owner:
+                self._deny(member, "suggest", "The build owner decides suggestions, so they can only comment.", run_id)
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             if kind == "suggestion" and run["status"] == COMPLETED:

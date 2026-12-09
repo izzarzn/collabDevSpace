@@ -3,8 +3,8 @@ import {
   Omnibar, Tab, TabGroup, Tag, TextArea, TextField,
 } from "@ceridianhcm/components";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useMemo, useRef, useState, type FormEvent } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "./api";
 import { Badge, Empty, ExternalLink, formatSize, InlineAlert, PageState, StatusBadge, TeamsLink, timeAgo } from "./components";
 import { useMe, usePipeline, useSettings } from "./hooks";
@@ -14,20 +14,23 @@ const ACCEPT = ".md,.txt,.json,.csv,.yaml,.yml,.log,.feature,.pdf,.docx,.xlsx,.p
 const MAX_FILES = 10;
 const JIRA_KEY = /\b([A-Z][A-Z0-9]{1,15}-\d{1,7})\b/;
 type Attaching = "repo" | "jira" | "link" | null;
+const MAX_REFERENCES = 5;
 // crypto.randomUUID only exists on https or localhost.
 const clientKey = () => crypto.randomUUID?.() ?? `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 
 function PageOmnibar() {
   return (
-    <Omnibar
-      id="home-omnibar"
-      startSection={
-        <div className="br-omnibar-title">
-          <HighlightedIcon id="home-omnibar-icon" iconName="rocketship" fill="blue" size="sm" />
-          <div><h1 className="evrHeading3">Build space</h1><p className="evrCaptionText">Describe a feature, attach its context, and follow every build</p></div>
-        </div>
-      }
-    />
+    <div className="br-page-header">
+      <Omnibar
+        id="home-omnibar"
+        startSection={
+          <div className="br-omnibar-title">
+            <HighlightedIcon id="home-omnibar-icon" iconName="home" fill="blue" size="sm" />
+            <div><h1 className="evrHeading3">Build space</h1><p className="evrCaptionText">Describe a feature, attach its context, and follow every build</p></div>
+          </div>
+        }
+      />
+    </div>
   );
 }
 
@@ -39,11 +42,13 @@ function Composer() {
   const [title, setTitle] = useState("");
   const [idea, setIdea] = useState("");
   const [repos, setRepos] = useState<RepoInput[]>([]);
+  const target = repos.find((r) => r.role === "target");
+  const references = repos.filter((r) => r.role === "reference");
   const [jira, setJira] = useState<string[]>([]);
   const [links, setLinks] = useState<LinkInput[]>([]);
   const [files, setFiles] = useState<File[]>([]);
   const [attaching, setAttaching] = useState<Attaching>(null);
-  const [draft, setDraft] = useState({ url: "", branch: "main", key: "", title: "" });
+  const [draft, setDraft] = useState({ url: "", branch: "main", key: "", title: "", refUrl: "", refBranch: "main" });
   const [notice, setNotice] = useState<string | null>(null);
   const [uploadErrors, setUploadErrors] = useState<{ runId: string; errors: string[] } | null>(null);
   const maxBytes = settings.data?.max_attachment_bytes ?? 5 * 1024 * 1024;
@@ -51,7 +56,7 @@ function Composer() {
 
   const start = useMutation({
     mutationFn: async () => {
-      const run = await api.startRun({ title: title.trim(), idea: idea.trim(), repos, jira, links, client_key: clientKey() });
+      const run = await api.startRun({ title: title.trim(), idea: idea.trim(), repos: [...(target ? [target] : []), ...references], jira, links, client_key: clientKey() });
       const errors: string[] = [];
       for (const file of files) {
         try {
@@ -69,14 +74,21 @@ function Composer() {
     },
   });
 
+  function addRepo(role: "target" | "reference") {
+    setNotice(null);
+    const raw = role === "target" ? draft.url : draft.refUrl;
+    const url = raw.trim().replace(/\.git$/, "");
+    if (!/^https:\/\/[^\s]+\/[^\s]+$/.test(url)) return setNotice("Use the repository's https URL, e.g. https://github.com/org/repo.");
+    if (repos.some((r) => r.url === url && !(role === "target" && r.role === "target"))) return setNotice("That repository is already attached.");
+    const branch = (role === "target" ? draft.branch : draft.refBranch).trim() || "main";
+    // A new target replaces the old one: there is only one place to raise the pull request.
+    setRepos(role === "target" ? [{ url, branch, role }, ...references] : [...repos, { url, branch, role }]);
+    setDraft(role === "target" ? { ...draft, url, branch } : { ...draft, refUrl: "", refBranch: "main" });
+  }
+
   function addAttachment() {
     setNotice(null);
-    if (attaching === "repo") {
-      const url = draft.url.trim().replace(/\.git$/, "");
-      if (!/^https:\/\/[^\s]+\/[^\s]+$/.test(url)) return setNotice("Use the repository's https URL, e.g. https://github.com/org/repo.");
-      if (repos.some((r) => r.url === url)) return setNotice("That repository is already attached.");
-      setRepos([...repos, { url, branch: draft.branch.trim() || "main" }]);
-    } else if (attaching === "jira") {
+    if (attaching === "jira") {
       const key = draft.key.trim().toUpperCase().match(JIRA_KEY)?.[1];
       if (!key) return setNotice("Enter a Jira key like DF-1234 or paste the ticket URL.");
       if (!jira.includes(key)) setJira([...jira, key]);
@@ -85,7 +97,7 @@ function Composer() {
       if (!/^https:\/\/\S+$/.test(url)) return setNotice("Links must start with https://.");
       setLinks([...links, { url, title: draft.title.trim() }]);
     }
-    setDraft({ url: "", branch: "main", key: "", title: "" });
+    setDraft({ url: "", branch: "main", key: "", title: "", refUrl: "", refBranch: "main" });
     setAttaching(null);
   }
 
@@ -100,16 +112,24 @@ function Composer() {
 
   function submit(event: FormEvent) {
     event.preventDefault();
+    // Only the Start build button may start a build, never another button in the form.
+    if ((event.nativeEvent as SubmitEvent).submitter?.id !== "start-build") return;
     if (title.trim().length < 3 || idea.trim().length < 5) return setNotice("Add a title (3+ characters) and describe the feature (5+ characters).");
-    if (!repos.length) return setNotice("Attach at least one repository: agents build on its branch.");
+    if (!target) return setNotice("Attach a target repository: agents build on its branch and raise the pull request there.");
     start.mutate();
   }
 
-  const toggle = (kind: Attaching) => { setNotice(null); setAttaching(attaching === kind ? null : kind); };
+  const toggle = (kind: Attaching) => {
+    setNotice(null);
+    if (kind === "repo") setDraft((d) => ({ ...d, url: target?.url ?? "", branch: target?.branch ?? "main" }));
+    else setDraft((d) => ({ ...d, url: "", title: "", key: "" }));
+    setAttaching(attaching === kind ? null : kind);
+  };
   const hasContext = repos.length + jira.length + links.length + files.length > 0;
 
   return (
-    <form onSubmit={submit} aria-label="Start a build">
+    <form onSubmit={submit} aria-label="Start a build"
+      onKeyDown={(e) => { if (e.key === "Enter" && e.target instanceof HTMLInputElement) e.preventDefault(); }}>
       <ContentContainer id="composer" density="standard">
         <ContentContainerSection id="composer-body">
           <ContentContainerHeader
@@ -128,7 +148,8 @@ function Composer() {
             {hasContext && (
               <ul className="br-chips" aria-label="Attached context">
                 {repos.map((r, i) => (
-                  <li key={r.url}><Tag id={`chip-repo-${i}`} label={`${r.url.replace(/^https:\/\//, "")} @${r.branch}`} startIcon="branch" status="info"
+                  <li key={r.url}><Tag id={`chip-repo-${i}`} label={`${r.role === "target" ? "Target" : "Reference"}: ${r.url.replace(/^https:\/\//, "")} @${r.branch}`}
+                    startIcon={r.role === "target" ? "merge" : "branch"} status={r.role === "target" ? "success" : "info"}
                     removeButtonAriaLabel={`Remove ${r.url}`} onRemove={() => setRepos(repos.filter((_, j) => j !== i))} /></li>
                 ))}
                 {jira.map((k) => (
@@ -146,12 +167,43 @@ function Composer() {
               </ul>
             )}
 
-            {attaching && (
+            {attaching === "repo" && (
+              <div className="br-attach-form br-repo-form">
+                <section className="br-repo-form__row" aria-labelledby="repo-target-title">
+                  <h3 id="repo-target-title" className="evrBodyText1 evrDemiBold">Target repository <span className="br-required" aria-hidden="true">*</span>
+                    <span className="evrCaptionText br-muted"> · code changes and the pull request go here</span></h3>
+                  <div className="br-repo-form__fields">
+                    {/* No native `required`: the form's Start build checks the saved target instead. */}
+                    <div className="br-attach-form__grow"><TextField id="attach-target-url" label="Repository URL" value={draft.url} onChange={(v) => setDraft({ ...draft, url: v })}
+                      helpText={target ? "Saved as the target. Edit and select Update to change it." : "https://github.com/org/repo"} /></div>
+                    <div className="br-attach-form__short"><TextField id="attach-target-branch" label="Base branch" value={draft.branch} onChange={(v) => setDraft({ ...draft, branch: v })} /></div>
+                    <div className="br-attach-form__actions">
+                      <Button id="attach-target-add" type="button" variant="secondary" size="medium" startIcon={target ? "refresh" : "add"} label={target ? "Update" : "Set target"} onClick={() => addRepo("target")} />
+                    </div>
+                  </div>
+                </section>
+                <Divider variant="lowEmp" className="br-divider" />
+                <section className="br-repo-form__row" aria-labelledby="repo-ref-title">
+                  <h3 id="repo-ref-title" className="evrBodyText1 evrDemiBold">Reference repositories
+                    <span className="evrCaptionText br-muted"> · optional, read-only code to learn from ({references.length}/{MAX_REFERENCES})</span></h3>
+                  <div className="br-repo-form__fields">
+                    <div className="br-attach-form__grow"><TextField id="attach-ref-url" label="Repository URL" value={draft.refUrl} onChange={(v) => setDraft({ ...draft, refUrl: v })}
+                      helpText="https://github.com/org/shared-library" disabled={references.length >= MAX_REFERENCES} /></div>
+                    <div className="br-attach-form__short"><TextField id="attach-ref-branch" label="Branch" value={draft.refBranch} onChange={(v) => setDraft({ ...draft, refBranch: v })}
+                      disabled={references.length >= MAX_REFERENCES} /></div>
+                    <div className="br-attach-form__actions">
+                      <Button id="attach-ref-add" type="button" variant="secondary" size="medium" startIcon="add" label="Add reference" disabled={references.length >= MAX_REFERENCES} onClick={() => addRepo("reference")} />
+                    </div>
+                  </div>
+                </section>
+                <div className="br-inline-actions br-inline-actions--end">
+                  <Button id="attach-repo-done" type="button" variant="tertiary" size="small" label="Done" onClick={() => setAttaching(null)} />
+                </div>
+              </div>
+            )}
+
+            {attaching && attaching !== "repo" && (
               <div className="br-attach-form">
-                {attaching === "repo" && <>
-                  <div className="br-attach-form__grow"><TextField id="attach-repo-url" label="Repository URL" value={draft.url} onChange={(v) => setDraft({ ...draft, url: v })} helpText="https://github.com/org/repo" /></div>
-                  <div className="br-attach-form__short"><TextField id="attach-repo-branch" label="Base branch" value={draft.branch} onChange={(v) => setDraft({ ...draft, branch: v })} /></div>
-                </>}
                 {attaching === "jira" && (
                   <div className="br-attach-form__grow"><TextField id="attach-jira" label="Jira ticket" value={draft.key} onChange={(v) => setDraft({ ...draft, key: v })} helpText="DF-1234 or the ticket URL" /></div>
                 )}
@@ -160,8 +212,8 @@ function Composer() {
                   <div className="br-attach-form__short"><TextField id="attach-link-title" label="Title" value={draft.title} onChange={(v) => setDraft({ ...draft, title: v })} /></div>
                 </>}
                 <div className="br-attach-form__actions">
-                  <Button id="attach-add" variant="secondary" size="medium" startIcon="add" label="Add" onClick={addAttachment} />
-                  <IconButton id="attach-cancel" iconName="x" variant="tertiaryNeutral" ariaLabel="Cancel" onClick={() => setAttaching(null)} />
+                  <Button id="attach-add" type="button" variant="secondary" size="medium" startIcon="add" label="Add" onClick={addAttachment} />
+                  <IconButton id="attach-cancel" type="button" iconName="x" variant="tertiaryNeutral" ariaLabel="Cancel" onClick={() => setAttaching(null)} />
                 </div>
               </div>
             )}
@@ -180,10 +232,10 @@ function Composer() {
         <Divider variant="lowEmp" className="br-divider" />
         <div className="br-card-footer">
           <div className="br-card-footer__start" role="group" aria-label="Attach context">
-            <Button id="attach-repo" variant="tertiary" size="small" startIcon="branch" label="Repository" onClick={() => toggle("repo")} />
-            <Button id="attach-jira-btn" variant="tertiary" size="small" startIcon="ticket" label="Jira ticket" onClick={() => toggle("jira")} />
-            <Button id="attach-link" variant="tertiary" size="small" startIcon="link" label="Document link" onClick={() => toggle("link")} />
-            <Button id="attach-files" variant="tertiary" size="small" startIcon="attach" label="Files" disabled={files.length >= MAX_FILES} onClick={() => fileInput.current?.click()} />
+            <Button id="attach-repo" type="button" variant="tertiary" size="small" startIcon="branch" label="Repository" onClick={() => toggle("repo")} />
+            <Button id="attach-jira-btn" type="button" variant="tertiary" size="small" startIcon="ticket" label="Jira ticket" onClick={() => toggle("jira")} />
+            <Button id="attach-link" type="button" variant="tertiary" size="small" startIcon="link" label="Document link" onClick={() => toggle("link")} />
+            <Button id="attach-files" type="button" variant="tertiary" size="small" startIcon="attach" label="Files" disabled={files.length >= MAX_FILES} onClick={() => fileInput.current?.click()} />
             <input ref={fileInput} type="file" multiple hidden accept={ACCEPT} onChange={(e) => pickFiles(e.target.files)} />
           </div>
           <Button id="start-build" type="submit" variant="primary" endIcon="arrowRight" label={start.isPending ? "Starting…" : "Start build"} disabled={!canStart || start.isPending} />
@@ -213,6 +265,19 @@ function BuildHistory() {
   const [query, setQuery] = useState("");
   const [tab, setTab] = useState<"all" | RunStatus>("all");
   const [mine, setMine] = useState(false);
+  const [params] = useSearchParams();
+  const focused = params.get("build");
+
+  // Opened from "Recent builds": clear the filters so the row is visible, then bring it into view.
+  useEffect(() => {
+    if (!focused) return;
+    setQuery("");
+    setTab("all");
+    setMine(false);
+  }, [focused]);
+  useEffect(() => {
+    if (focused && runs.data) document.getElementById(`history-row-${focused}`)?.scrollIntoView({ behavior: "smooth", block: "center" });
+  }, [focused, runs.data]);
 
   const stageTitle = useMemo(() => {
     const titles = new Map(pipeline.data?.stages.map((s) => [s.id, s.title]) ?? []);
@@ -262,7 +327,7 @@ function BuildHistory() {
                   </thead>
                   <tbody>
                     {filtered.map((r) => (
-                      <tr key={r.id} onClick={() => navigate(`/builds/${r.id}`)}>
+                      <tr key={r.id} id={`history-row-${r.id}`} className={r.id === focused ? "is-focused" : undefined} onClick={() => navigate(`/builds/${r.id}`)}>
                         <td>
                           <Link className="br-table__title evrBodyText2 evrDemiBold" to={`/builds/${r.id}`} onClick={(e) => e.stopPropagation()}>{r.title}</Link>
                           <div className="br-table__meta"><code className="evrCaptionText">{r.id}</code>{r.jira.map((k) => <Badge key={k} tone="neutral" label={k} />)}
