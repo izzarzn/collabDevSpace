@@ -1,10 +1,10 @@
 import {
-  Button, EmptyState, IconButton, Modal, ModalBody, ModalHeader, NotificationBanner, NotificationBannerBody,
-  Spinner, Tag, type TTagStatus,
+  Avatar, Button, EmptyState, HighlightedIcon, Icon, IconButton, Modal, ModalBody, ModalHeader, NotificationBanner,
+  NotificationBannerBody, Popover, PopoverBody, PopoverFooter, PopoverHeader, Spinner, Tag, type TTagStatus,
 } from "@ceridianhcm/components";
-import { useId, useState, type ReactNode } from "react";
-import { api } from "./api";
-import type { RunStatus, SuggestionStatus } from "./types";
+import { useId, useRef, useState, type ReactNode } from "react";
+import { api, session } from "./api";
+import type { Me, RunStatus, SuggestionStatus } from "./types";
 
 export type Tone = "success" | "info" | "warning" | "error" | "neutral";
 
@@ -139,6 +139,53 @@ export function formatSize(bytes: number): string {
 
 export function initials(name: string): string {
   return name.split(/[\s._-]+/).filter(Boolean).slice(0, 2).map((p) => p[0]?.toUpperCase()).join("") || "?";
+}
+
+/** "My account" avatar panel (Dayforce standard), shown at the end of the global header. */
+export function ProfileMenu({ me }: { me: Me }) {
+  const id = useEvrId("profile");
+  const trigger = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const role = me.role.replace(/_/g, " ");
+  const roleLabel = role.charAt(0).toUpperCase() + role.slice(1);
+  const signedInAt = session.signedInAt();
+  const tint = { color: "var(--evr-interactive-primary-default)", backgroundColor: "var(--evr-surfaces-status-informative-lowemp)" };
+  return (
+    <>
+      <Avatar ref={trigger} id={`${id}-trigger`} size="md" initials={initials(me.name)} title={me.name} {...tint}
+        ariaLabel={`My account, ${me.name}`} onClick={() => setOpen(!open)} />
+      <Popover id={`${id}-popover`} className="br-profile" open={open} triggerRef={trigger} onClose={() => setOpen(false)}
+        ariaLabelledBy={`${id}-name`} anchorOrigin={{ vertical: "bottom", horizontal: "right" }}
+        transformOrigin={{ vertical: "top", horizontal: "right" }} offset={{ vertical: "1.25rem", horizontal: "0.75rem" }}>
+        <PopoverHeader id={`${id}-header`} className="br-profile__header" closeButtonAriaLabel="Close my account"
+          onCloseButtonClick={() => setOpen(false)}>
+          <span className="br-profile__eyebrow evrCaptionText evrDemiBold"><Icon name="profile" size="sm" />My account</span>
+        </PopoverHeader>
+        <PopoverBody id={`${id}-body`} className="br-profile__body">
+          <div className="br-profile__identity">
+            <Avatar id={`${id}-avatar`} size="xl" initials={initials(me.name)} {...tint} />
+            <h2 id={`${id}-name`} className="evrHeading3">{me.name}</h2>
+            <Tag id={`${id}-role`} label={roleLabel} status="info" />
+          </div>
+          <dl className="br-profile__rows">
+            <div className="br-profile__row">
+              <HighlightedIcon id={`${id}-role-icon`} iconName="personShield" fill="blue" size="sm" />
+              <div><dt className="evrCaptionText evrDemiBold">Role</dt><dd className="evrBodyText2">{roleLabel}</dd></div>
+            </div>
+            {signedInAt && (
+              <div className="br-profile__row">
+                <HighlightedIcon id={`${id}-login-icon`} iconName="timeUndo" fill="blue" size="sm" />
+                <div><dt className="evrCaptionText evrDemiBold">Last login</dt><dd className="evrBodyText2">{formatDate(signedInAt)}</dd></div>
+              </div>
+            )}
+          </dl>
+        </PopoverBody>
+        <PopoverFooter id={`${id}-footer`} className="br-profile__footer">
+          <Button id={`${id}-logout`} variant="primary" startIcon="logout" label="Log out" onClick={() => void api.logout()} />
+        </PopoverFooter>
+      </Popover>
+    </>
+  );
 }
 
 /** A file row with preview (text only) and download, used for reports, artifacts and attachments. */

@@ -29,6 +29,7 @@ export interface Pipeline {
 export interface RepoInput {
   url: string;
   branch: string;
+  role?: "target" | "reference";
 }
 
 export interface LinkInput {

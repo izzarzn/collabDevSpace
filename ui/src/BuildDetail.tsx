@@ -1,19 +1,19 @@
 import {
-  Avatar, Button, ContentContainer, FormStepper, Icon, IconButton, NotificationBanner, NotificationBannerBody,
-  NotificationBannerFooter, NotificationBannerFooterActions, NotificationBannerHeader, Omnibar, Tab, TabGroup,
-  type TFormStepperStep,
+  Avatar, Button, ContentContainer, Icon, IconButton, NotificationBanner, NotificationBannerBody,
+  NotificationBannerFooter, NotificationBannerFooterActions, NotificationBannerHeader, Omnibar,
 } from "@ceridianhcm/components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, artifactUrl, attachmentUrl, viewUrl } from "./api";
 import {
-  CopyButton, Empty, ExternalLink, FileRow, formatSize, initials, PageState, PreviewDialog, StatusBadge, TeamsLink, timeAgo,
+  CopyButton, Empty, ExternalLink, FileRow, formatSize, initials, PageState, PreviewDialog, safeHref, StatusBadge, TeamsLink, timeAgo,
 } from "./components";
 import { Discussion } from "./Discussion";
 import { useManifest, useMe, useSettings } from "./hooks";
 import { StagePanel, type Preview } from "./StagePanels";
 import type { Manifest, Me, RunEvent, RunView } from "./types";
+import { defaultStage, type SideView, STEPS, StepHeader, stepOf, SubStageTabs, WorkflowNav } from "./Workflow";
 
 const TEXT_TYPES = new Set(["md", "txt", "json", "csv", "yaml", "yml", "log", "feature"]);
 
@@ -135,8 +135,25 @@ export function BuildDetail() {
   const view = useQuery({ queryKey: ["run", id], queryFn: () => api.run(id), enabled: Boolean(id) });
   const manifest = useManifest(id);
   const [params, setParams] = useSearchParams();
-  const [tab, setTab] = useState("build-tab-discussion");
   const [preview, setPreview] = useState<{ name: string; text: string } | null>(null);
+  const [chatOpen, setChatOpen] = useState(false);
+  const seenKey = `br_discussion_seen_${id}`;
+  const [seen, setSeen] = useState(() => Number(localStorage.getItem(seenKey) ?? 0));
+  const messageCount = view.data
+    ? (view.data.run.data.discussion?.length ?? 0) + view.data.events.filter((e) => e.type === "teams_notified").length
+    : 0;
+  const unread = Math.max(messageCount - seen, 0);
+
+  useEffect(() => {
+    setSeen(Number(localStorage.getItem(seenKey) ?? 0));
+  }, [seenKey]);
+
+  // Everything is read while the window is open, including messages that arrive live.
+  useEffect(() => {
+    if (!chatOpen || !view.data) return;
+    localStorage.setItem(seenKey, String(messageCount));
+    setSeen(messageCount);
+  }, [chatOpen, messageCount, seenKey, view.data]);
   const teamsUrl = settings.data?.teams_channel_url;
 
   const openPreview: Preview = (name, url) => {
@@ -149,19 +166,17 @@ export function BuildDetail() {
         {view.data && me.data && (() => {
           const v = view.data;
           const run = v.run;
-          const currentIndex = Math.max(v.stages.findIndex((s) => s.state === "current"), 0);
-          const requested = v.stages.findIndex((s) => s.id === params.get("stage"));
-          const selectedIndex = requested >= 0 ? requested : run.status === "completed" ? v.stages.length - 1 : currentIndex;
-          const selected = v.stages[selectedIndex];
+          const currentStage = v.stages.find((s) => s.state === "current")?.id ?? v.stages[0]?.id;
+          const requested = v.stages.find((s) => s.id === params.get("stage"))?.id;
+          const selectedStage = requested ?? (run.status === "completed" ? "done" : currentStage);
+          const selectedStep = stepOf(selectedStage) ?? STEPS[0];
+          const sideView = params.get("view") === "activity" || params.get("view") === "evidence" ? params.get("view") as SideView : null;
+          const evidenceCount = 2 + (manifest?.artifacts.length ?? 0) + (run.data.inputs?.files?.length ?? 0);
           const open = (run.data.discussion ?? []).filter((i) => i.status === "proposed" || i.status === "in_progress").length;
-          const steps: TFormStepperStep[] = v.stages.map((s) => ({
-            id: `stage-step-${s.id}`,
-            label: s.title,
-            status: s.state === "done" || run.status === "completed" ? "complete" : s.state === "current" ? "partial" : "incomplete",
-          }));
 
           return (
             <>
+              <div className="br-page-header">
               <Omnibar
                 id="build-omnibar"
                 startSection={
@@ -184,6 +199,7 @@ export function BuildDetail() {
                   </div>
                 }
               />
+              </div>
 
               <SummaryStrip view={v} />
               <EscalationBanner view={v} me={me.data} />
@@ -196,46 +212,66 @@ export function BuildDetail() {
                 </div>
               )}
 
-              <div className="br-workflow">
-                <ContentContainer id="workflow-rail" className="br-workflow__rail">
-                  <div className="br-workflow__rail-inner">
-                    <p className="evrCaptionText evrDemiBold br-rail-title">WORKFLOW · {v.stages.length} STAGES</p>
-                    <FormStepper
-                      id="stage-stepper"
-                      variant="vertical"
-                      steps={steps}
-                      activeStepIndex={selectedIndex}
-                      onActiveStepIndexChange={(i) => setParams({ stage: v.stages[i].id }, { replace: true })}
-                      textMap={{ ariaLabel: "Build stages", stepXofY: "Stage {0} of {1}", incompleteLabel: "Pending", partialLabel: "In progress", completeLabel: "Passed" }}
-                    />
-                  </div>
-                </ContentContainer>
+              <div className={`br-workflow${chatOpen ? " br-workflow--chat" : ""}`}>
+                <WorkflowNav
+                  view={v}
+                  selectedStep={selectedStep.id}
+                  activeView={sideView}
+                  evidenceCount={evidenceCount}
+                  onSelectStep={(step) => setParams({ stage: step.id === selectedStep.id && !sideView ? selectedStage : defaultStage(v, step) }, { replace: true })}
+                  onSelectView={(view) => setParams({ view }, { replace: true })}
+                />
 
                 <ContentContainer id="workflow-stage" density="spacious" className="br-workflow__main">
-                  <div className="br-workflow__main-inner">
-                    <StagePanel key={selected.id} view={v} stage={selected} me={me.data} onPreview={openPreview} />
+                  <div className="br-workflow__main-inner br-step-panel" key={sideView ?? selectedStep.id}>
+                    {sideView === "activity" ? (
+                      <>
+                        <header className="br-step-head"><h2 className="evrHeading2">Activity log</h2></header>
+                        <Activity events={v.events} />
+                      </>
+                    ) : sideView === "evidence" ? (
+                      <>
+                        <header className="br-step-head"><h2 className="evrHeading2">Evidence</h2></header>
+                        <Evidence view={v} manifest={manifest} onPreview={openPreview} />
+                      </>
+                    ) : (
+                      <>
+                        <StepHeader view={v} step={selectedStep} />
+                        <SubStageTabs view={v} step={selectedStep} active={selectedStage} onChange={(stage) => setParams({ stage }, { replace: true })}>
+                          {(stage) => <StagePanel key={stage.id} view={v} stage={stage} me={me.data} onPreview={openPreview} />}
+                        </SubStageTabs>
+                      </>
+                    )}
                   </div>
                 </ContentContainer>
 
-                <ContentContainer id="workflow-aside" className="br-workflow__aside">
-                  <TabGroup
-                    id="build-tabs"
-                    activeId={tab}
-                    onActiveIdChange={setTab}
-                    textMap={{ ariaLabel: "Build conversation", viewAllAriaLabel: "View all tabs", overflowButtonPrevAriaLabel: "Previous", overflowButtonNextAriaLabel: "Next" }}
-                  >
-                    <Tab id="build-tab-discussion" label={open ? `Discussion (${open})` : "Discussion"}>
+                {chatOpen && (
+                  <section id="discussion-window" className="br-chat" aria-label="Discussion">
+                    <header className="br-chat__head">
+                      <h2 className="evrHeading4">{open ? `Discussion (${open})` : "Discussion"}</h2>
+                      <div className="br-chat__actions">
+                        {safeHref(teamsUrl) && (
+                          <ExternalLink href={teamsUrl} className="br-chat__teams evrBodyText2">
+                            <Icon name="chatBubbles" size="sm" />Teams channel<Icon name="linkNewWindow" size="sm" />
+                          </ExternalLink>
+                        )}
+                        <IconButton id="discussion-close" iconName="x" variant="tertiaryNeutral" size="small" ariaLabel="Close discussion" onClick={() => setChatOpen(false)} />
+                      </div>
+                    </header>
+                    <div className="br-chat__body">
                       <Discussion view={v} me={me.data} teamsUrl={teamsUrl} />
-                    </Tab>
-                    <Tab id="build-tab-activity" label="Activity">
-                      <Activity events={v.events} />
-                    </Tab>
-                    <Tab id="build-tab-evidence" label="Evidence">
-                      <Evidence view={v} manifest={manifest} onPreview={openPreview} />
-                    </Tab>
-                  </TabGroup>
-                </ContentContainer>
+                    </div>
+                  </section>
+                )}
               </div>
+
+              {!chatOpen && (
+                <div className="br-chat-launcher">
+                  <IconButton id="discussion-open" iconName="chatBubbles" variant="primary" size="large" ariaLabel={unread ? `Open discussion, ${unread} new` : "Open discussion"}
+                    onClick={() => setChatOpen(true)} />
+                  {unread > 0 && <span className="br-chat-launcher__count evrCaptionText evrBold" aria-hidden="true">{unread > 99 ? "99+" : unread}</span>}
+                </div>
+              )}
             </>
           );
         })()}

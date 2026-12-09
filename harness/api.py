@@ -12,12 +12,12 @@ import threading
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, StringConstraints, field_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 from starlette.routing import Route
 
 from .broadcast import EVENTS_TOPIC, Broadcaster, TooManyStreams, manifest_topic
@@ -148,6 +148,7 @@ class ResumeRequest(BaseModel):
 class RepoInput(BaseModel):
     url: str = Field(pattern=r"^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._~/-]+$", max_length=300)
     branch: str = Field(default="main", pattern=r"^[A-Za-z0-9._/-]{1,100}$")
+    role: Literal["target", "reference"] | None = None
 
     @field_validator("branch")
     @classmethod
@@ -165,10 +166,24 @@ class LinkInput(BaseModel):
 class StartRunRequest(BaseModel):
     title: str = Field(min_length=3, max_length=120)
     idea: str = Field(min_length=5, max_length=4000)
-    repos: list[RepoInput] = Field(min_length=1, max_length=5)
+    repos: list[RepoInput] = Field(min_length=1, max_length=6)
     jira: list[JiraKey] = Field(default_factory=list, max_length=5)
     links: list[LinkInput] = Field(default_factory=list, max_length=10)
     client_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+    @model_validator(mode="after")
+    def _one_target_first(self) -> StartRunRequest:
+        """Exactly one target repo (where the PR is raised), listed first; the rest are read-only references."""
+        targets = [r for r in self.repos if r.role == "target"]
+        if len(targets) > 1:
+            raise ValueError("Choose exactly one target repository.")
+        target = targets[0] if targets else self.repos[0]
+        others = [r for r in self.repos if r is not target]
+        if len({r.url for r in self.repos}) != len(self.repos):
+            raise ValueError("Each repository can be attached only once.")
+        self.repos = [target.model_copy(update={"role": "target"}),
+                      *(r.model_copy(update={"role": "reference"}) for r in others)]
+        return self
 
 
 class AttachmentUpload(BaseModel):
