@@ -1,6 +1,6 @@
 import {
-  Button, Checkbox, ContentContainer, ContentContainerHeader, ContentContainerSection, Divider, HighlightedIcon, IconButton,
-  Omnibar, Tab, TabGroup, Tag, TextArea, TextField,
+  Button, ContentContainer, ContentContainerHeader, ContentContainerSection, Divider, HighlightedIcon, IconButton,
+  Omnibar, SearchField, SimpleFilterControlGroup, SimpleFilterToggle, Tab, TabGroup, Tag, TextArea, TextField,
 } from "@ceridianhcm/components";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
@@ -136,7 +136,7 @@ function Composer() {
             id="composer-header"
             title="What should we build?"
             subtitle="The agents scope, plan, build, test and open a pull request. Your team approves every gate."
-            media={<HighlightedIcon id="composer-icon" iconName="sparkle" fill="blue" size="md" />}
+            media={<HighlightedIcon id="composer-icon" iconName="sparkle" fill="purple" size="md" />}
             mediaAlignment="top"
           />
           <div className="br-stack">
@@ -286,6 +286,7 @@ function BuildHistory() {
 
   const list = runs.data ?? [];
   const count = (s: "all" | RunStatus) => (s === "all" ? list.length : list.filter((r) => r.status === s).length);
+  const myCount = list.filter((r) => r.owner === me.data?.name).length;
   const filtered = list.filter((r) => {
     const text = `${r.title} ${r.id} ${r.owner} ${r.jira.join(" ")}`.toLowerCase();
     return (!query || text.includes(query.toLowerCase())) && (tab === "all" || r.status === tab) && (!mine || r.owner === me.data?.name);
@@ -298,7 +299,7 @@ function BuildHistory() {
           id="history-header"
           title={`Build history (${list.length})`}
           subtitle="Every feature build, its stage, discussion and pull request"
-          media={<HighlightedIcon id="history-icon" iconName="list" fill="neutral" size="md" />}
+          media={<HighlightedIcon id="history-icon" iconName="list" fill="teal" size="md" />}
           mediaAlignment="top"
         />
         <div className="br-stack">
@@ -312,9 +313,12 @@ function BuildHistory() {
           </TabGroup>
           <div className="br-filterbar">
             <div className="br-filterbar__search">
-              <TextField id="history-search" label="Search builds" value={query} onChange={setQuery} helpText="Title, id, owner or Jira key" />
+              <SearchField id="history-search" placeholder="Search by title, owner or Jira key" inputValue={query} onInputValueChange={setQuery}
+                onClear={() => setQuery("")} textMap={{ ariaLabel: "Search builds", clearButtonAriaLabel: "Clear search" }} />
             </div>
-            <Checkbox id="history-mine" label="Only my builds" checkedState={mine ? "checked" : "unchecked"} onChange={() => setMine(!mine)} />
+            <SimpleFilterControlGroup id="history-filters" ariaLabel="Build filters">
+              <SimpleFilterToggle id="history-mine" selected={mine} onClick={() => setMine(!mine)}>{`My builds (${myCount})`}</SimpleFilterToggle>
+            </SimpleFilterControlGroup>
           </div>
           <PageState loading={runs.isLoading} error={runs.error}>
             {filtered.length === 0 ? (
@@ -323,7 +327,7 @@ function BuildHistory() {
               <div className="br-table-wrap">
                 <table className="br-table">
                   <thead>
-                    <tr><th scope="col">Build</th><th scope="col">Owner</th><th scope="col">Stage</th><th scope="col">Status</th><th scope="col">Discussion</th><th scope="col">Updated</th><th scope="col"><span className="br-sr-only">Links</span></th></tr>
+                    <tr><th scope="col">Build</th><th scope="col">Owner</th><th scope="col">Stage</th><th scope="col" className="br-col-inset">Status</th><th scope="col">Discussion</th><th scope="col">Updated</th><th scope="col"><span className="br-sr-only">Links</span></th></tr>
                   </thead>
                   <tbody>
                     {filtered.map((r) => (
