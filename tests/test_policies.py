@@ -194,6 +194,14 @@ def test_repo_agent_files_follow_policy(engine):
     assert check_agents(engine.pipeline, ROOT_DIR / ".github" / "agents", ROOT_DIR / ".vscode" / "mcp.json") == []
 
 
+def test_dashboard_workflow_shows_every_pipeline_stage(engine):
+    # A stage missing from STEPS has no tab, so its approval card cannot be reached.
+    steps = (ROOT_DIR / "ui" / "src" / "Workflow.tsx").read_text(encoding="utf-8")
+    steps = steps[steps.index("export const STEPS"):steps.index("];", steps.index("export const STEPS"))]
+    missing = [s.id for s in engine.pipeline.stages if f'"{s.id}"' not in steps]
+    assert missing == []
+
+
 def test_agent_lint_flags_extra_tools_and_unknown_servers(engine, tmp_path: Path):
     agents = tmp_path / "agents"
     agents.mkdir()

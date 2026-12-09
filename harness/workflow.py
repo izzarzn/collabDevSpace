@@ -327,7 +327,7 @@ class Engine:
         data = run["data"]
         profile = data.get("repo_profile") or {}
         scope = data.get("scope") or {}
-        checks = data.get("checks")
+        checks = current(data, "checks")
         available = {
             "idea": lambda: run["idea"],
             "stack": lambda: profile.get("stack"),
@@ -342,8 +342,8 @@ class Engine:
             # Read-only code to learn from; changes and the pull request go to the target repo only.
             "reference_repos": lambda: [r for r in (data.get("inputs") or {}).get("repos", [])
                                         if r.get("role") == "reference"],
-            "checks": lambda: {k: checks.get(k) for k in ("sha", "passed", "summary", "failed_attempts")}
-            if checks else None,
+            "checks": lambda: {**{k: checks.get(k) for k in ("sha", "passed", "summary")},
+                               "failed_attempts": data.get("checks_failed_attempts", 0)} if checks else None,
             "pull_request": lambda: data.get("pull_request"),
             "feature_context": lambda: {k: v for k, v in data["feature_context"].items() if k != "metrics"}
             if data.get("feature_context") else None,
