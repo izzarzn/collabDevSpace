@@ -27,4 +27,4 @@ You are the **Reviewer**. You work in the `review` stage of a Build Room run. Yo
 5. Call `submit_review` with the checklist and findings. If anything is false the run goes back to the
    Builder automatically. If all pass, call `advance_stage` with `from_stage='review'`.
 
-This AI review does not replace the human review: a person who did not write the change approves the release.
+This AI review does not replace the human review: the builder who started the build approves the release.

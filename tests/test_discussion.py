@@ -17,7 +17,7 @@ PRIYA = {"Authorization": "Bearer brh_priya"}
 def client(settings, seed_member):
     store = Store(settings.db_path)
     seed_member(store, "asha", "builder")
-    seed_member(store, "priya", "approver")
+    seed_member(store, "priya", "builder")
     store.close()
     with TestClient(create_app(settings)) as c:
         yield c

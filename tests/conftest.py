@@ -53,7 +53,7 @@ def people(engine: Engine) -> dict[str, Member]:
     return {
         "asha": make_member(engine, "asha", "builder"),
         "asha_agent": make_member(engine, "asha", "builder", "agent"),
-        "priya": make_member(engine, "priya", "approver"),
+        "priya": make_member(engine, "priya", "builder"),
         "raj": make_member(engine, "raj", "release_manager"),
         "vik": make_member(engine, "vik", "viewer"),
     }

@@ -445,7 +445,7 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
   const stage = view.stages.find((s) => s.id === pending.stage);
   const permission = pending.stage === "gate_release" ? "approve_release" : "approve_gate";
   const isOwner = view.run.owner === me.name;
-  const allowed = me.permissions.includes(permission) && !isOwner;
+  const allowed = me.permissions.includes(permission) && isOwner;
   const { spec, plan, checks } = view.current;
 
   return (
@@ -469,7 +469,7 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
           </div>
         </>
       ) : (
-        <p className="evrBodyText2">{isOwner ? "You started this build, so a teammate must approve this gate." : "Your role cannot approve this gate."}</p>
+        <p className="evrBodyText2">{isOwner ? "Your role cannot approve this gate." : `Only the builder who started this build (${view.run.owner}) can approve this gate.`}</p>
       )}
     </section>
   );

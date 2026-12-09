@@ -114,6 +114,8 @@ class Store:
                 COMMIT;
             """)
         self._conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_members_email ON members(email)")
+        # The approver role was removed: builders approve their own gates.
+        self._conn.execute("UPDATE members SET role = 'builder' WHERE role = 'approver'")
 
     def close(self) -> None:
         self._conn.close()

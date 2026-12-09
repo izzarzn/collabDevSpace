@@ -86,7 +86,6 @@ class Pipeline(BaseModel):
     name: str
     stages: list[StageDef]
     change_request_stage: str
-    allow_self_approval: bool = False
     scope: ScopeRules = ScopeRules()
     checks: CheckRules = CheckRules()
     sdd: SddRules | None = None

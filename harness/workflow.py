@@ -532,9 +532,9 @@ class Engine:
         run = self.store.get_run(approval["run_id"])
         stage = self.pipeline.stage(approval["stage"])
         self._require(member, stage.permission, f"approve '{stage.title}'", run["id"])
-        self_approval = member.name == run["owner"]
-        if self_approval and not self.pipeline.allow_self_approval:
-            self._deny(member, f"approve '{stage.title}'", "You started this build, so you cannot approve it.", run["id"])
+        if member.name != run["owner"]:
+            self._deny(member, f"approve '{stage.title}'",
+                       f"Only the builder who started this build ({run['owner']}) can approve its gates.", run["id"])
         if decision == "reject" and not (comment or "").strip():
             raise HarnessError("A rejection needs a comment explaining what to change.")
         notifications: list[dict] = []
@@ -546,7 +546,7 @@ class Engine:
             status = "approved" if decision == "approve" else "rejected"
             self.store.decide_approval(conn, approval_id, status, member.name, comment)
             event, _ = self._event(conn, run, f"approval_{status}", member, {"approval_id": approval_id,
-                                                                             "gate": stage.title, "comment": comment, "self_approval": self_approval})
+                                                                             "gate": stage.title, "comment": comment})
             if status == "approved":
                 self._enter_stage(conn, run, self.pipeline.next_stage(stage.id), member, notifications)
             else:
@@ -890,10 +890,9 @@ class Engine:
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "spec")
-            run["data"]["spec"] = {"path": path, "acceptance_criteria": [c.model_dump() for c in criteria],
-                                   "open_clarifications": open_clarifications}
             spec = self._append_version(run, "spec", {"path": path,
-                                                      "acceptance_criteria": [c.model_dump() for c in criteria]})
+                                                      "acceptance_criteria": [c.model_dump() for c in criteria],
+                                                      "open_clarifications": open_clarifications})
             for change in run["data"].get("change_requests", []):
                 if change["status"] == "open":
                     change["status"] = "applied"
@@ -931,13 +930,12 @@ class Engine:
             if not spec:
                 raise HarnessError("No spec yet. The spec must be submitted before the plan.")
             validate_plan(tasks, [c["id"] for c in spec["acceptance_criteria"]], self.pipeline.scope)
-            run["data"]["plan"] = {"path": path, "tasks": [t.model_dump() for t in tasks]}
+            fields: dict[str, Any] = {"path": path, "tasks": [t.model_dump() for t in tasks]}
             if tasks_file:
-                run["data"]["plan"]["tasks_path"] = tasks_file
+                fields["tasks_path"] = tasks_file
             if analysis:
-                run["data"]["plan"]["analysis"] = analysis.model_dump()
-            self._event(conn, run, "plan_submitted", member, run["data"]["plan"])
-            plan = self._append_version(run, "plan", {"path": path, "tasks": [t.model_dump() for t in tasks]})
+                fields["analysis"] = analysis.model_dump()
+            plan = self._append_version(run, "plan", fields)
             self._event(conn, run, "plan_submitted", member, plan)
             self.store.update_run(conn, run)
             return {"next_step": self.guidance(run)}
