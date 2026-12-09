@@ -285,7 +285,6 @@ class Engine:
             "next_step": self.guidance(run),
             "policy": self._policy(run, stage),
             "limits": {"scope": self.pipeline.scope.model_dump(), "checks": self.pipeline.checks.model_dump()},
-            "allow_self_approval": self.pipeline.allow_self_approval,
         }
 
     def _policy(self, run: dict[str, Any], stage: StageDef) -> dict[str, Any]:

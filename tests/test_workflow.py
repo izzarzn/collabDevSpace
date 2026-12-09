@@ -43,7 +43,7 @@ def pass_preview_gate(engine, people, run_id):
     """Approve the UI preview gate when the pipeline has one."""
     run = engine.store.get_run(run_id)
     if engine.pipeline.stage(run["current_stage"]).preview:
-        engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+        engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
 
 
 def to_gate_plan(engine, people, run_id):

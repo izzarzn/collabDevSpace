@@ -218,7 +218,6 @@ export interface RunView {
     review?: { passed: boolean } | null;
   };
   next_step: string;
-  allow_self_approval?: boolean;
   events: RunEvent[];
 }
 
