@@ -15,11 +15,10 @@ SPEC_KIT = {"initialized": True, "constitution": True, "agents_md": True,
 PROFILE = {"stack": ["node"], "commands": {}, "spec_kit": SPEC_KIT}
 ANALYSIS_OK = Analysis(critical=0, high=0, constitution_ok=True, summary="Consistent.")
 
-# pipeline.yaml lets every role approve; these keep the engine's role checks covered.
+# Role permissions without approvals, to keep the engine's role checks covered.
 STRICT_PERMISSIONS = {
     "viewer": {"view", "comment"},
     "builder": {"view", "comment", "start_run", "request_change", "resume_run"},
-    "approver": {"view", "comment", "start_run", "request_change", "resume_run", "approve_gate"},
 }
 
 
@@ -37,7 +36,7 @@ def pass_spec_gate(engine, people, run_id):
     """Approve the optional spec gate when the pipeline has one."""
     run = engine.store.get_run(run_id)
     if run["current_stage"] == "gate_spec":
-        engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+        engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
 
 
 def to_gate_plan(engine, people, run_id):
@@ -67,7 +66,7 @@ def test_happy_path_reaches_done(engine, people):
     assert run["status"] == "waiting_approval" and run["current_stage"] == "gate_plan"
 
     approval = engine.store.pending_approval(run_id)
-    engine.decide(people["priya"], approval["id"], "approve")
+    engine.decide(people["asha"], approval["id"], "approve")
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
@@ -77,7 +76,7 @@ def test_happy_path_reaches_done(engine, people):
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
     release = engine.store.pending_approval(run_id)
-    engine.decide(people["raj"], release["id"], "approve")
+    engine.decide(people["asha"], release["id"], "approve")
     assert engine.store.get_run(run_id)["status"] == "completed"
 
 
@@ -115,20 +114,22 @@ def test_advance_is_idempotent(engine, people):
     assert again["already_advanced"] is True
 
 
-def test_self_approval_and_wrong_role_are_blocked_and_logged(engine, people):
+def test_only_the_owner_with_the_right_role_can_decide_and_blocks_are_logged(engine, people):
     run_id = start(engine, people)
     to_gate_plan(engine, people, run_id)
     approval = engine.store.pending_approval(run_id)
 
     with pytest.raises(PermissionDenied):
-        engine.decide(strict("asha", "builder"), approval["id"], "approve")  # owner + builder role
+        engine.decide(strict("asha", "builder"), approval["id"], "approve")  # owner without approve permission
+    with pytest.raises(PermissionDenied, match="Only the builder who started"):
+        engine.decide(people["priya"], approval["id"], "approve")  # teammate
     with pytest.raises(PermissionDenied):
-        engine.decide(strict("vik", "viewer"), approval["id"], "approve")
+        engine.decide(people["vik"], approval["id"], "approve")
     with pytest.raises(PermissionDenied):
         engine.decide(people["asha_agent"], approval["id"], "approve")  # agents never approve
 
     blocked = [e for e in engine.store.events_after(0, run_id) if e["type"] == "action_blocked"]
-    assert len(blocked) >= 2
+    assert len(blocked) >= 3
     assert engine.store.pending_approval(run_id)["status"] == "pending"
 
 
@@ -150,27 +151,18 @@ def to_gate_spec_as(engine, member):
     return run_id
 
 
-def test_owner_can_approve_own_gate_when_allowed_and_it_is_recorded(engine, people):
-    engine.pipeline = engine.pipeline.model_copy(update={"allow_self_approval": True})
+def test_owner_approves_own_gate_and_it_is_recorded(engine, people):
     run_id = to_gate_spec_as(engine, people["raj"])
 
     engine.decide(people["raj"], engine.store.pending_approval(run_id)["id"], "approve")
     approved = engine.store.find_events("approval_approved", run_id)
-    assert approved and approved[-1]["payload"]["self_approval"] is True
+    assert approved and approved[-1]["actor"].endswith("raj")
 
 
-def test_owner_cannot_approve_own_gate_when_not_allowed(engine, people):
-    engine.pipeline = engine.pipeline.model_copy(update={"allow_self_approval": False})
-    run_id = to_gate_spec_as(engine, people["raj"])
-
-    with pytest.raises(PermissionDenied, match="cannot approve"):
-        engine.decide(people["raj"], engine.store.pending_approval(run_id)["id"], "approve")
-
-
-def test_release_gate_needs_release_manager(engine, people):
+def test_release_gate_needs_release_permission(engine, people):
     run_id = start(engine, people)
     to_gate_plan(engine, people, run_id)
-    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
@@ -179,15 +171,10 @@ def test_release_gate_needs_release_manager(engine, people):
     engine.advance(agent, run_id, "review")
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
+    gate_only = Member(name="asha", role="builder", kind="human",
+                       permissions=frozenset(STRICT_PERMISSIONS["builder"] | {"approve_gate"}))
     with pytest.raises(PermissionDenied):
-        engine.decide(strict("priya", "approver"), engine.store.pending_approval(run_id)["id"], "approve")
-
-
-def test_every_human_role_can_approve_with_shipped_pipeline(engine, people):
-    run_id = start(engine, people)
-    to_gate_plan(engine, people, run_id)
-    engine.decide(people["vik"], engine.store.pending_approval(run_id)["id"], "approve")  # viewer
-    assert engine.store.get_run(run_id)["current_stage"] == "build"
+        engine.decide(gate_only, engine.store.pending_approval(run_id)["id"], "approve")
 
 
 def test_reject_sends_back_with_feedback(engine, people):
@@ -195,8 +182,8 @@ def test_reject_sends_back_with_feedback(engine, people):
     to_gate_plan(engine, people, run_id)
     approval = engine.store.pending_approval(run_id)
     with pytest.raises(HarnessError, match="comment"):
-        engine.decide(people["priya"], approval["id"], "reject")
-    engine.decide(people["priya"], approval["id"], "reject", "Only annual leave for now")
+        engine.decide(people["asha"], approval["id"], "reject")
+    engine.decide(people["asha"], approval["id"], "reject", "Only annual leave for now")
     run = engine.store.get_run(run_id)
     assert run["current_stage"] == engine.pipeline.stage("gate_plan").on_reject and run["status"] == "active"
     assert current(run["data"], "plan") is None
@@ -204,8 +191,9 @@ def test_reject_sends_back_with_feedback(engine, people):
     assert rejected["status"] == "superseded" and rejected["superseded_by"].startswith("approval_rejected#")
     assert "Only annual leave" in engine.guidance(run)
 
-    engine.submit_plan(people["asha_agent"], run_id, "specs/leave/plan.md", [
-        Task(id="T1", title="Annual leave balance only", ac_ids=["AC-1", "AC-2"])])
+    engine.submit_plan(people["asha_agent"], run_id, f"specs/{run_id}/plan.md", [
+        Task(id="T1", title="Annual leave balance only", ac_ids=["AC-1", "AC-2"])],
+        f"specs/{run_id}/tasks.md", ANALYSIS_OK)
     plan = current(engine.store.get_run(run_id)["data"], "plan")
     assert plan["id"] == "plan-v2" and plan["triggered_by"] == rejected["superseded_by"]
 
@@ -213,7 +201,7 @@ def test_reject_sends_back_with_feedback(engine, people):
 def test_failed_checks_escalate_after_retry_limit_and_resume(engine, people):
     run_id = start(engine, people)
     to_gate_plan(engine, people, run_id)
-    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     for attempt in range(engine.pipeline.checks.max_retries):
@@ -235,7 +223,7 @@ def test_failed_checks_escalate_after_retry_limit_and_resume(engine, people):
 def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
     run_id = start(engine, people)
     to_gate_plan(engine, people, run_id)
-    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
@@ -256,7 +244,7 @@ def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
 def test_failed_review_sends_back_to_build(engine, people):
     run_id = start(engine, people)
     to_gate_plan(engine, people, run_id)
-    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
@@ -327,7 +315,7 @@ def test_start_run_retry_with_client_key_returns_same_run(engine, people):
 def test_agent_view_returns_only_what_the_stage_needs(engine, people):
     run_id = start(engine, people)
     to_gate_plan(engine, people, run_id)
-    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
 
     stage = engine.agent_view(run_id)
     assert stage["run"]["current_stage"] == "build" and stage["current_agent"] == "builder"
@@ -342,10 +330,10 @@ def test_agent_view_returns_only_what_the_stage_needs(engine, people):
         engine.agent_view(run_id, "everything")
 
 
-def test_check_results_for_agents_are_compact_but_log_keeps_full_output(engine, people):
+def test_check_results_for_agents_are_compact_and_the_event_stays_log_free(engine, people):
     run_id = start(engine, people)
     to_gate_plan(engine, people, run_id)
-    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
     engine.advance(people["asha_agent"], run_id, "build")
     noise = "\n".join(f"  ok line {i}" for i in range(2000))
     outcome = {"passed": False, "summary": "Failed: test.", "results": [
@@ -359,8 +347,8 @@ def test_check_results_for_agents_are_compact_but_log_keeps_full_output(engine, 
     assert build == {"name": "build", "status": "passed"}
     assert len(test["output"]) <= engine.pipeline.policies.max_output_chars
     assert "AssertionError: expected 0 to equal 5" in test["output"]
-    logged = [e for e in engine.store.events_after(0, run_id) if e["type"] == "checks_failed"][0]
-    assert len(logged["payload"]["results"][1]["output"]) > len(test["output"])
+    logged = [e for e in engine.store.events_after(0, run_id) if e["type"] == "checks_completed"][0]
+    assert logged["payload"]["results"][1]["status"] == "failed" and "output" not in logged["payload"]["results"][1]
 
 
 def test_response_size_is_counted_per_stage_with_budget_warning(engine, people):

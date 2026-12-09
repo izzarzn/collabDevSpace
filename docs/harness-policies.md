@@ -192,10 +192,10 @@ flowchart LR
 
 | AIDLC / Spec Kit rule | Build Room implementation |
 |---|---|
-| People decide, agents prepare (12) | Gates `gate_spec`, `gate_plan`, `gate_release`. Agents can never approve (agent tokens lose approve permissions). No self-approval. |
+| People decide, agents prepare (12) | Gates `gate_spec`, `gate_plan`, `gate_release`. Only the builder who started the build approves or rejects them. Agents can never approve (agent tokens lose approve permissions). |
 | "A prior yes does not authorize a changed payload" (12) | A change request cancels the pending approval and clears later results. A rejection sends the run back and needs approval again. |
 | Implement only approved scope; keep checks honest (07) | Builder follows the approved tasks.md. Fixer never skips or deletes tests, never lowers thresholds and never changes Sonar issue status. |
-| Independent review (07) | The AI reviewer is evidence only. The release gate needs a release manager who is not the run owner. |
+| Independent review (07) | The AI reviewer is evidence only. The builder who started the build approves the release; the merge on GitHub still follows the repo's own review rules. |
 | Distinguish observed results from agent reports (07) | Reviewer marks Playwright-observed results separately. Checks run on the server, on the pushed commit. |
 | Stop when failure repeats without progress (07, 12) | `max_consecutive_errors`, the tool budget and the check retry limit all escalate to a human |
 | Receipt before retrying an outward write (14) | `start_run` `client_key`, a single PR per run, a Jira comment only if none mentions the run id |
@@ -273,7 +273,7 @@ To turn off the SDD file rules too (paths, tasks.md, analysis), remove the whole
   cost. Token cost is the agent-efficiency workstream's area.
 - `open_clarifications` and the `analysis` counts (`critical`, `high`, `constitution_ok`) are reported by the
   agent, and the harness works with those numbers as given (team decision, iteration 2). They are stored
-  with the run, so the spec and plan approvers see them at the gates. The human gates are the backstop.
+  with the run, so the builder sees them at the spec and plan gates. The human gates are the backstop.
 - Spec Kit's `tasks` template tends to produce many tasks. The Planner must merge them into 8 or fewer, or
   `submit_plan` refuses them.
 
@@ -334,3 +334,14 @@ Changes:
 - `.github/copilot-instructions.md`: fallback for agents when `policy.speckit` is empty (write the same files
   and do the analyze check themselves).
 - Tests: 2 new switch tests. 35/35 pass.
+
+### Iteration 3 (2026-12-09)
+Decision:
+- Spec, plan and release approvals go to the builder who started the build. The `approver` role is removed.
+
+Changes:
+- `harness/workflow.py`: `decide` only accepts the run owner (with the gate's permission). Anyone else is
+  blocked and logged. Agents still can never approve.
+- `pipeline.yaml`: `allow_self_approval` removed; `approver` role removed; viewers can no longer approve.
+- `harness/store.py`: existing `approver` members are migrated to `builder` on start-up.
+- UI: the approval card is shown to the build's owner only.

@@ -12,6 +12,7 @@ from harness.pipeline import HARNESS_TOOLS
 from harness.policy import HarnessError, PermissionDenied
 from harness.repo import detect_spec_kit
 from harness.scope import AcceptanceCriterion, Analysis, Task
+from harness.workflow import current
 from test_workflow import ANALYSIS_OK, CLEAR, PROFILE, start
 
 
@@ -101,6 +102,7 @@ def test_repeated_rejected_calls_escalate(engine, people):
 
 # ------------------------------------------------------------------- Spec Kit
 def test_repo_without_spec_kit_cannot_leave_repo_scan(engine, people):
+    engine.pipeline.sdd.require_spec_kit = True
     run_id = start(engine, people)
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "intake")
@@ -138,7 +140,7 @@ def test_spec_must_live_in_feature_dir_without_open_clarifications(engine, peopl
     with pytest.raises(HarnessError, match="NEEDS CLARIFICATION"):
         engine.submit_spec(agent, run_id, f"specs/{run_id}/spec.md", ac, open_clarifications=1)
     engine.submit_spec(agent, run_id, f"specs/{run_id}/spec.md", ac)
-    assert engine.store.get_run(run_id)["data"]["spec"]["open_clarifications"] == 0
+    assert current(engine.store.get_run(run_id)["data"], "spec")["open_clarifications"] == 0
 
 
 def test_plan_needs_tasks_file_and_clean_analysis(engine, people):
@@ -147,7 +149,7 @@ def test_plan_needs_tasks_file_and_clean_analysis(engine, people):
     engine.submit_spec(agent, run_id, f"specs/{run_id}/spec.md",
                        [AcceptanceCriterion(id="AC-1", text="Balance is shown per leave type")])
     engine.advance(agent, run_id, "spec")
-    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
     folder, tasks = f"specs/{run_id}", [Task(id="T001", title="Balance API client", ac_ids=["AC-1"])]
     with pytest.raises(HarnessError, match="speckit.tasks"):
         engine.submit_plan(agent, run_id, f"{folder}/plan.md", tasks)
@@ -157,7 +159,7 @@ def test_plan_needs_tasks_file_and_clean_analysis(engine, people):
         engine.submit_plan(agent, run_id, f"{folder}/plan.md", tasks, f"{folder}/tasks.md",
                            Analysis(critical=1, constitution_ok=False))
     engine.submit_plan(agent, run_id, f"{folder}/plan.md", tasks, f"{folder}/tasks.md", ANALYSIS_OK)
-    plan = engine.store.get_run(run_id)["data"]["plan"]
+    plan = current(engine.store.get_run(run_id)["data"], "plan")
     assert plan["tasks_path"] == f"{folder}/tasks.md" and plan["analysis"]["critical"] == 0
 
 

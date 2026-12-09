@@ -27,13 +27,16 @@
         "Authorization": "Bearer ${input:buildroom-agent-token}"
       }
     },
-    // GitHub (OAuth). Only the toolsets the Releaser needs are enabled, to stay far below the
+    // GitHub (OAuth). Only the pull_requests toolset the Releaser needs is enabled, to stay far below the
     // 120-tool limit of agent mode and to keep agent context small.
+    // mcp_apps_disable_form_deferral: create_pull_request opens the PR directly instead of
+    // rendering an MCP App form, which is invisible when the Releaser runs as a subagent.
     "github": {
       "type": "http",
       "url": "https://api.githubcopilot.com/mcp/",
       "headers": {
-        "X-MCP-Toolsets": "context,repos,pull_requests,actions"
+        "X-MCP-Toolsets": "pull_requests",
+        "X-MCP-Features": "mcp_apps_disable_form_deferral"
       }
     },
     // Atlassian (OAuth, choose dayforce.atlassian.net). Jira stories and Confluence pages.

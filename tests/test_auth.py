@@ -122,6 +122,15 @@ def test_old_token_database_is_migrated(settings):
     store.close()
 
 
+def test_removed_approver_role_is_migrated_to_builder(settings, seed_member):
+    store = Store(settings.db_path)
+    seed_member(store, "arjun", "approver")
+    store.close()
+    store = Store(settings.db_path)
+    assert store.list_members()[0]["role"] == "builder"
+    store.close()
+
+
 def test_cli_add_member_requires_email_and_strong_password(settings, monkeypatch, capsys):
     monkeypatch.setenv("BUILDROOM_DATA_DIR", str(settings.data_dir))
     monkeypatch.setattr("sys.stdin", __import__("io").StringIO("short\n"))

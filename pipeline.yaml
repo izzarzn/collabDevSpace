@@ -99,9 +99,8 @@ stages:
 # Where a change request sends the build back to.
 change_request_stage: spec
 
-# Whether the person who started a build may approve its gates (role checks still apply,
-# agents can never approve, and every self-approval is recorded in the event log).
-allow_self_approval: true
+# Gates are approved or rejected by the builder who started the build (role checks still apply,
+# agents can never approve, and every decision is recorded in the event log).
 
 scope:
   max_question_rounds: 2
@@ -127,7 +126,7 @@ sdd:
   #          otherwise the run cannot leave repo_scan (requirement spec_kit).
   #   false: no Spec Kit needed. Repos that have it still use the Spec Kit commands; repos without it get
   #          the same files (spec.md, plan.md, tasks.md) written by the agents directly.
-  require_spec_kit: true
+  require_spec_kit: false
   # Spec Kit feature folder for a run. Passed to Spec Kit as SPECIFY_FEATURE_DIRECTORY.
   # spec.md, plan.md and tasks.md must be registered from this folder.
   feature_dir: specs/{run_id}
@@ -185,8 +184,7 @@ agents:
     mcp: [buildroom, github, atlassian-mcp-server]
 
 roles:
-  # Every human role can approve any gate; agents still can never approve.
-  viewer: [view, comment, approve_gate, approve_release]
+  # Only the builder who started a build approves its gates; agents can never approve.
+  viewer: [view, comment]
   builder: [view, comment, start_run, request_change, resume_run, approve_gate, approve_release]
-  approver: [view, comment, start_run, request_change, resume_run, approve_gate, approve_release]
   release_manager: [view, comment, start_run, request_change, resume_run, approve_gate, approve_release]

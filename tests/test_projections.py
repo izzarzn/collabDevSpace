@@ -75,7 +75,7 @@ def raw_event(run_id: str, type_: str, stage: str, payload: dict | None = None) 
 
 def finish(engine, people, run_id: str) -> None:
     agent = people["asha_agent"]
-    engine.decide(people["priya"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
     engine.advance(agent, run_id, "quality")
@@ -83,7 +83,7 @@ def finish(engine, people, run_id: str) -> None:
     engine.advance(agent, run_id, "review")
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
-    engine.decide(people["raj"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
 
 
 def test_parallel_capture_and_drain_flushes_summary_on_done(engine, people, run_store, wired):
@@ -285,7 +285,7 @@ def test_crash_gap_backfill_and_reproject(engine, people, run_store, wired):
     assert projector.drain(run_id, timeout=10)
     assert manifest(run_store, run_id)["seq"] == sqlite_ids[-1]
     report = run_store.read_view(run_id, "dev_report.md")
-    assert "specs/leave/plan.md" in report and views.SYNTHESIS_PENDING not in report
+    assert f"specs/{run_id}/plan.md" in report and views.SYNTHESIS_PENDING not in report
     assert run_store.read_view(run_id, "stakeholder_summary.md")
 
 
