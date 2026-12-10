@@ -1,6 +1,6 @@
 import { Icon, Tab, TabGroup, type TIconColor, type TIconName } from "@ceridianhcm/components";
 import type { CSSProperties, ReactNode } from "react";
-import { Badge, plural, type Tone } from "./components";
+import { Badge, plural, titleCase, type Tone } from "./components";
 import type { RunView, StageView } from "./types";
 
 export type StepStatus = "pending" | "inProgress" | "waitingForApproval" | "completed" | "needsHelp";
@@ -89,7 +89,7 @@ export function WorkflowNav({ view, selectedStep, activeView, evidenceCount, onS
   return (
     <div className="br-wf">
       <nav aria-label="Workflow">
-        <span className="evrCaptionText evrBold br-wf__title">Workflow</span>
+        <h2 className="evrBodyText1 evrBold br-wf__heading">Workflow</h2>
         <ol className="br-wf__list">
           {STEPS.map((step, i) => {
             const status = statuses[i];
@@ -119,9 +119,9 @@ export function WorkflowNav({ view, selectedStep, activeView, evidenceCount, onS
           })}
         </ol>
       </nav>
-      <nav aria-label="Activity">
-        <span className="evrCaptionText evrBold br-wf__title">Activity</span>
-        <SideRow icon="information" label="Activity log" caption={plural(view.events.length, "update")}
+      <nav aria-label="Others">
+        <h2 className="evrBodyText1 evrBold br-wf__heading">Others</h2>
+        <SideRow icon="information" label="Activity Log" caption={plural(view.events.length, "update")}
           selected={activeView === "activity"} onClick={() => onSelectView("activity")} />
         <SideRow icon="file" label="Evidence" caption={plural(evidenceCount, "file")}
           selected={activeView === "evidence"} onClick={() => onSelectView("evidence")} />
@@ -146,7 +146,7 @@ export function StepHeader({ view, step }: { view: RunView; step: WorkflowStep }
     <header className="br-step-head" data-status={status}>
       <span className="evrCaptionText br-muted">Step {index + 1} of {STEPS.length}</span>
       <div className="br-step-head__title">
-        <h2 className="evrHeading2">{step.label}</h2>
+        <h2 className="evrHeading3">{step.label}</h2>
         <Badge tone={meta.tone} label={meta.label} />
       </div>
       <p className="evrBodyText2 br-muted">{step.summary}</p>
@@ -174,7 +174,7 @@ export function SubStageTabs({ view, step, active, onChange, children }: {
         const st = subStatus(view, s);
         return (
           // iconName is deprecated in Everest tabs but is the only way to show a status icon; app.css colours it via data-testid.
-          <Tab key={s.id} id={`substage-${s.id}`} label={s.title} iconName={st === "completed" ? "circle" : STATUS_META[st].icon} testId={`substage-${s.id}-${st}`}>
+          <Tab key={s.id} id={`substage-${s.id}`} label={titleCase(s.title)} iconName={st === "completed" ? "circle" : STATUS_META[st].icon} testId={`substage-${s.id}-${st}`}>
             {s.id === active ? children(s) : null}
           </Tab>
         );

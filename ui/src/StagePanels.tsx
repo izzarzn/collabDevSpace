@@ -3,15 +3,17 @@ import {
 } from "@ceridianhcm/components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useState, type ReactNode } from "react";
-import { api, artifactUrl, attachmentUrl, viewUrl } from "./api";
+import { api, artifactUrl, attachmentUrl } from "./api";
 import {
-  Badge, ExternalLink, FileRow, formatDate, formatDuration, formatSize, InlineAlert, plural, sentenceCase, type Tone,
+  Badge, ExternalLink, FileRow, formatDate, formatDuration, formatSize, InlineAlert, plural, sentenceCase, titleCase, type Tone,
 } from "./components";
+import { REPORTS, ReportRow } from "./Report";
 import type { Me, RepoInput, RunEvent, RunView, SeverityCounts, StageView, VersionedEntry } from "./types";
 
 export type Preview = (name: string, url: string) => void;
 
 const TEXT_TYPES = new Set(["md", "txt", "json", "csv", "yaml", "yml", "log", "feature"]);
+const FILE_STATUS: Record<string, string> = { A: "Added", M: "Modified", D: "Deleted", R: "Renamed", C: "Copied" };
 
 const STAGE_META: Record<string, { heading: string; icon: TIconName }> = {
   intake: { heading: "Original requirement", icon: "note" },
@@ -66,7 +68,7 @@ function downloadJson(name: string, data: unknown) {
 function Box({ title, children, wide }: { title: string; children: ReactNode; wide?: boolean }) {
   return (
     <section className={`br-box${wide ? " br-box--wide" : ""}`}>
-      <h3 className="br-box__title evrHeading4">{title}</h3>
+      <h3 className="br-box__title evrHeading4">{titleCase(title)}</h3>
       <div className="br-box__body evrBodyText2">{children}</div>
     </section>
   );
@@ -174,7 +176,7 @@ function RepoScanPanel({ view }: { view: RunView }) {
       <Box title="Base commit"><code>{p.base_sha ?? "Not recorded"}</code></Box>
       <Box title="Commands" wide>
         {p.commands && Object.keys(p.commands).length ? (
-          <dl className="br-facts">{Object.entries(p.commands).map(([k, v]) => <Fragment key={k}><dt>{k}</dt><dd>{v ? <code>{v}</code> : <span className="br-muted">None</span>}</dd></Fragment>)}</dl>
+          <dl className="br-facts">{Object.entries(p.commands).map(([k, v]) => <Fragment key={k}><dt>{sentenceCase(k)}</dt><dd>{v ? <code>{v}</code> : <span className="br-muted">None</span>}</dd></Fragment>)}</dl>
         ) : <Muted />}
       </Box>
       <Box title="Spec Kit readiness">
@@ -193,7 +195,7 @@ function ScopePanel({ view }: { view: RunView }) {
     <div className="br-box-grid">
       <Box title="Decision">
         <div className="br-inline-actions">
-          <Badge tone={s.decision === "proceed" ? "success" : s.decision === "ask" ? "warning" : "info"} label={sentenceCase(s.decision ?? "pending")} />
+          <Badge tone={s.decision === "proceed" ? "success" : s.decision === "ask" ? "warning" : "info"} label={sentenceCase(sentenceCase(s.decision ?? "pending"))} />
           <span className="evrCaptionText">{plural(s.rounds_used ?? 0, "question round")}</span>
         </div>
       </Box>
@@ -312,7 +314,7 @@ function BuildPanel({ view }: { view: RunView }) {
         {feedback.length ? <ul className="br-plain-list">{feedback.map((f, i) => <li key={i}>{f.comment ?? "(no comment)"} <Badge tone={f.addressed ? "success" : "warning"} label={f.addressed ? "Addressed" : "Open"} /></li>)}</ul> : <Muted>None.</Muted>}
       </Box>
       <Box title={`Changed files (${files.length})`}>
-        {files.length ? <ul className="br-changed-files">{files.map((f) => <li key={f.path}><Badge tone={f.status === "A" ? "success" : f.status === "D" ? "error" : "info"} label={f.status} /><code>{f.path}</code></li>)}</ul> : <Muted>Appears after the first quality check.</Muted>}
+        {files.length ? <ul className="br-changed-files">{files.map((f) => <li key={f.path}><Badge tone={f.status === "A" ? "success" : f.status === "D" ? "error" : "info"} label={FILE_STATUS[f.status.charAt(0)] ?? f.status} /><code>{f.path}</code></li>)}</ul> : <Muted>Appears after the first quality check.</Muted>}
       </Box>
     </div>
   );
@@ -360,7 +362,7 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
                   <tr key={r.name}>
                     <td>{r.name}</td>
                     <td>{r.policy ?? "—"}</td>
-                    <td><Badge tone={r.status === "passed" ? "success" : r.status === "skipped" ? "neutral" : "error"} label={`${sentenceCase(r.status)}${r.exit_code != null && r.status !== "passed" ? ` (${r.exit_code})` : ""}${r.reason ? ` · ${r.reason}` : ""}`} /></td>
+                    <td><Badge tone={r.status === "passed" ? "success" : r.status === "skipped" ? "neutral" : "error"} label={`${sentenceCase(sentenceCase(r.status))}${r.exit_code != null && r.status !== "passed" ? ` (${r.exit_code})` : ""}${r.reason ? ` · ${r.reason}` : ""}`} /></td>
                     <td>{r.command ? <code>{r.command}</code> : "—"}</td>
                     <td className="br-nowrap">{r.duration_s != null ? `${r.duration_s.toFixed(1)}s` : "—"}</td>
                     <td>{r.log_ref ? <Button id={`log-${r.name}`} size="small" variant="tertiary" startIcon="view" label="View" onClick={() => onPreview(r.log_ref!, artifactUrl(view.run.id, r.log_ref!))} /> : "—"}</td>
@@ -496,7 +498,7 @@ function PullRequestPanel({ view }: { view: RunView }) {
   );
 }
 
-function DonePanel({ view, onPreview }: { view: RunView; onPreview: Preview }) {
+function DonePanel({ view }: { view: RunView }) {
   const done = view.run.status === "completed";
   const [showPreview, setShowPreview] = useState(false);
   const checkedSha = versionsOf(view.run.data.checks).filter((c) => c.status === "active" && c.passed).pop()?.sha;
@@ -507,8 +509,7 @@ function DonePanel({ view, onPreview }: { view: RunView; onPreview: Preview }) {
       </Box>
       <Box title="Reports" wide>
         <ul className="br-file-list">
-          <FileRow name="stakeholder_summary.md" url={viewUrl(view.run.id, "stakeholder_summary.md")} onPreview={onPreview} />
-          <FileRow name="dev_report.md" url={viewUrl(view.run.id, "dev_report.md")} onPreview={onPreview} />
+          {REPORTS.map((r) => <ReportRow key={r.file} runId={view.run.id} report={r} />)}
         </ul>
       </Box>
       {done && (
@@ -578,7 +579,7 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
     <section className="br-approval" aria-labelledby="approval-title">
       <div className="br-approval__head">
         <HighlightedIcon id="approval-icon" iconName="approval" fill="yellow" size="sm" />
-        <div><p className="evrCaptionText evrDemiBold">Approval needed</p><h3 id="approval-title" className="evrHeading4">{stage?.title ?? pending.stage}</h3></div>
+        <div><p className="evrCaptionText evrDemiBold">Approval Needed</p><h3 id="approval-title" className="evrHeading4">{titleCase(stage?.title ?? pending.stage)}</h3></div>
       </div>
       {pending.stage === "gate_spec" && spec && <ul>{spec.acceptance_criteria.map((c) => <li key={c.id}><code>{c.id}</code> {c.text}</li>)}</ul>}
       {pending.stage === "gate_plan" && plan && <ul>{plan.tasks.map((t) => <li key={t.id}><code>{t.id}</code> {t.title}</li>)}</ul>}
@@ -640,15 +641,15 @@ export function StagePanel({ view, stage, me, onPreview }: { view: RunView; stag
     case "quality": body = <QualityPanel view={view} onPreview={onPreview} />; break;
     case "review": body = <ReviewPanel view={view} />; break;
     case "pull_request": body = <PullRequestPanel view={view} />; break;
-    case "done": body = <DonePanel view={view} onPreview={onPreview} />; break;
+    case "done": body = <DonePanel view={view} />; break;
     default: body = stage.gate ? <GatePanel view={view} stage={stage} me={me} /> : <Muted>No details for this stage.</Muted>;
   }
   return (
-    <section className="br-stage" aria-label={meta.heading}>
+    <section className="br-stage" aria-label={titleCase(meta.heading)}>
       <ContentContainerHeader
         id={`stage-header-${stage.id}`}
-        title={meta.heading}
-        subtitle={`${stage.title}${stage.agent ? ` · ${stage.agent}` : ""}${duration != null ? ` · ${formatDuration(duration)}` : ""}`}
+        title={titleCase(meta.heading)}
+        subtitle={`${titleCase(stage.title)}${stage.agent ? ` · ${stage.agent}` : ""}${duration != null ? ` · ${formatDuration(duration)}` : ""}`}
         media={<HighlightedIcon id={`stage-icon-${stage.id}`} iconName={meta.icon} fill={state.tone === "success" ? "green" : state.tone === "warning" ? "yellow" : state.tone === "error" ? "red" : "blue"} size="md" />}
         mediaAlignment="top"
         actions={<Badge tone={state.tone} label={state.label} />}
