@@ -1,8 +1,8 @@
-# Build Room
+# Collab DevSpace
 
-Build Room is an agent harness that takes a feature idea and turns it into a validated pull request. It runs a fixed, policy-enforced pipeline (scope, spec, plan, build, quality, review, release), with human approval gates. GitHub Copilot custom agents do the work in VS Code. They talk to the harness through an MCP server, and the harness decides what they may do at each step.
+Collab DevSpace is an agent harness that takes a feature idea and turns it into a validated pull request. It runs a fixed, policy-enforced pipeline (scope, spec, plan, build, quality, review, release), with human approval gates. GitHub Copilot custom agents do the work in VS Code. They talk to the harness through an MCP server, and the harness decides what they may do at each step.
 
-> Package: `build-room` 0.1.0 ([pyproject.toml](pyproject.toml)). Pipeline name: `idea-to-pull-request` ([pipeline.yaml](pipeline.yaml)).
+> Package: `collab-devSpace` 0.1.0 ([pyproject.toml](pyproject.toml)). Pipeline name: `idea-to-pull-request` ([pipeline.yaml](pipeline.yaml)).
 
 ## Table of Contents
 
@@ -31,7 +31,7 @@ Build Room is an agent harness that takes a feature idea and turns it into a val
 
 ## Project Overview
 
-**The problem it solves.** AI coding agents left to themselves can skip steps, wander out of scope, use the wrong tools, loop until they burn their budget, or open pull requests no human has checked. Build Room puts a deterministic workflow engine between the agents and the work:
+**The problem it solves.** AI coding agents left to themselves can skip steps, wander out of scope, use the wrong tools, loop until they burn their budget, or open pull requests no human has checked. Collab DevSpace puts a deterministic workflow engine between the agents and the work:
 
 - Every feature build is a **run** that moves through the stages defined in [pipeline.yaml](pipeline.yaml).
 - Agents can leave a stage only when its required evidence exists (spec, plan, passing checks, security scan, review).
@@ -59,7 +59,7 @@ Build Room is an agent harness that takes a feature idea and turns it into a val
 | Scope check | Checklist (`who`, `what`, `where`, `done`), limited question rounds, and size limits | [harness/scope.py](harness/scope.py) |
 | Spec-Driven Development | Optional GitHub Spec Kit integration; the feature folder is `specs/<run-id>` | [pipeline.yaml](pipeline.yaml) (`sdd`) |
 | Repo scan | Clones the target repo, detects the stack and the build/test/lint/typecheck commands | [harness/repo.py](harness/repo.py) |
-| Optional knowledge graph context | Queries a repository knowledge graph MCP server over stdio and falls back to search when it is unavailable | [harness/graph_context.py](harness/graph_context.py) |
+| Knowledge graph context | Queries a repository knowledge graph MCP server over stdio and falls back to search when it is unavailable | [harness/graph_context.py](harness/graph_context.py) |
 | Sandboxed quality checks | Only allow-listed executables run, never through a shell. Secrets are stripped from the environment and the output. Patch, logs and test results are captured | [harness/checks.py](harness/checks.py) |
 | Security scan gate | KODEM `open_source` and `code` scan results are submitted. New `critical`/`high` findings block the build | [pipeline.yaml](pipeline.yaml) (`security`), [.github/prompts](.github/prompts) |
 | AI review gate | A checklist-based review. A failed review sends the run back to `build` | [harness/workflow.py](harness/workflow.py) |
@@ -72,16 +72,11 @@ Build Room is an agent harness that takes a feature idea and turns it into a val
 | Authentication | Email and password sign-in for humans (scrypt), bearer agent tokens for MCP, role permissions | [harness/policy.py](harness/policy.py) |
 | Metrics | In-process counters and timers at `/api/metrics` | [harness/metrics.py](harness/metrics.py) |
 
-### Not implemented in this repository
-
-- CI/CD workflows. There is no `.github/workflows` folder.
-- Database migrations tooling. The SQLite schema is created and upgraded automatically on startup by [harness/store.py](harness/store.py).
-
 ---
 
 ## System Architecture
 
-Build Room is a single Python process ([harness/api.py](harness/api.py)) that serves:
+Collab DevSpace is a single Python process ([harness/api.py](harness/api.py)) that serves:
 
 1. A **REST and SSE API** under `/api` for the dashboard.
 2. An **MCP endpoint** at `/mcp` (streamable HTTP, stateless, JSON responses) for the Copilot agents.
@@ -99,9 +94,9 @@ flowchart LR
         C[conductor]
         A[repo-scout / scoper / planner /<br/>builder / fixer / reviewer / releaser]
     end
-    subgraph Harness["Build Room process (FastAPI + Uvicorn)"]
+    subgraph Harness["Collab DevSpace process (FastAPI + Uvicorn)"]
         API["/api REST + SSE"]
-        MCP["/mcp Build Room MCP tools"]
+        MCP["/mcp Collab DevSpace MCP tools"]
         PRV["/preview sandbox"]
         ENG[Workflow Engine<br/>workflow.py + pipeline.yaml]
         CHK[Quality checks<br/>checks.py]
@@ -151,7 +146,7 @@ flowchart LR
 |---|---|
 | [harness/cli.py](harness/cli.py) | The `buildroom` command: `serve`, member management, `check-agents` |
 | [harness/api.py](harness/api.py) | FastAPI app, auth middleware, REST/SSE routes, MCP route mount, static UI mount |
-| [harness/mcp_server.py](harness/mcp_server.py) | Registers the Build Room MCP tools and wraps each call in policy guards |
+| [harness/mcp_server.py](harness/mcp_server.py) | Registers the Collab DevSpace MCP tools and wraps each call in policy guards |
 | [harness/workflow.py](harness/workflow.py) | `Engine`: run lifecycle, stage transitions, gates, change requests, discussion, escalation, resume, stage results |
 | [harness/pipeline.py](harness/pipeline.py) | Loads and validates `pipeline.yaml` (Pydantic models) |
 | [harness/scope.py](harness/scope.py) | Scope decisions; spec and plan validation against size limits |
@@ -179,7 +174,7 @@ flowchart LR
 
 Defined in [pipeline.yaml](pipeline.yaml). The engine enforces this order; agents cannot skip a stage or a gate.
 
-| # | Stage | Agent | Requires to leave | Build Room tools (in addition to always-allowed) | Budget | Spec Kit |
+| # | Stage | Agent | Requires to leave | Collab DevSpace tools (in addition to always-allowed) | Budget | Spec Kit |
 |---|---|---|---|---|---|---|
 | 1 | `intake` | conductor | – | – | default (25) | – |
 | 2 | `repo_scan` | repo-scout | `repo_profile`, `spec_kit` | `scan_repo`, `save_conventions`, `retrieve_feature_context`, `save_feature_context` | 15 | – |
@@ -211,55 +206,6 @@ stateDiagram-v2
     active --> completed: release approved, stage done
     completed --> [*]
 ```
-
-### End-to-end flow: from idea to validated pull request
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor H as Builder (human)
-    participant UI as Dashboard
-    participant C as Conductor agent
-    participant S as Stage agents
-    participant BR as Build Room MCP + Engine
-    participant G as Git workspace / checks
-    participant X as External MCP (Jira, GitHub, AiDA, KODEM...)
-
-    H->>UI: Start build (title, idea, repos, Jira, links)
-    UI->>BR: POST /api/runs
-    Note over C,BR: Or the Conductor calls start_run (client_key keeps it idempotent)
-    C->>BR: get_run(run_id) → next_step, policy.allowed_tools, context
-    C->>S: runSubagent(repo-scout)
-    S->>BR: scan_repo → clone, detect stack/commands
-    S->>BR: retrieve_feature_context (optional KG) / save_feature_context
-    S->>BR: save_conventions, advance_stage
-    C->>S: runSubagent(scoper)
-    S->>BR: assess_scope (≤2 rounds × ≤5 questions)
-    S-->>C: questions (Conductor relays them to the human)
-    S->>BR: record_clarifications, advance_stage
-    S->>BR: submit_spec (≤5 ACs), advance_stage
-    BR-->>UI: gate_spec → waiting_approval
-    C->>BR: wait_for_approval
-    H->>UI: Approve / reject spec
-    C->>S: runSubagent(planner) → submit_plan (≤8 tasks), advance_stage
-    H->>UI: Approve plan (gate_plan)
-    C->>S: runSubagent(builder) → tests first, commits on run branch
-    C->>S: runSubagent(fixer)
-    S->>BR: run_quality_checks
-    BR->>G: build, test, lint, typecheck, secrets (allow-listed)
-    G-->>BR: results + patch + logs
-    S->>X: KODEM open_source + code scans
-    S->>BR: submit_security_scan
-    C->>S: runSubagent(reviewer) → submit_review
-    BR-->>UI: gate_preview (sandboxed UI preview)
-    H->>UI: Approve preview
-    C->>S: runSubagent(releaser)
-    S->>X: GitHub: open / update the PR (Jira link)
-    S->>BR: record_pull_request, advance_stage
-    H->>UI: Approve release (gate_release)
-    BR-->>UI: done (status completed)
-```
-
 ### Validation loops and replanning
 
 The engine sends work back to an earlier stage, and invalidates the results from that stage onward, in these cases:
@@ -275,27 +221,6 @@ The engine sends work back to an earlier stage, and invalidates the results from
 | Suggestion approved by the owner | Applied as a change request → `spec` | – |
 | Tool budget exceeded / 3 rejected calls in a row | – | Run escalates |
 
-```mermaid
-sequenceDiagram
-    autonumber
-    participant F as Fixer / Reviewer
-    participant BR as Engine
-    actor H as Human
-    F->>BR: run_quality_checks
-    BR-->>F: failed (attempts_left, compact errors ≤ 2000 chars)
-    F->>F: fix code, commit
-    F->>BR: run_quality_checks
-    alt failed attempts > max_retries
-        BR->>BR: status = escalated (Teams card)
-        H->>BR: POST /api/runs/{id}/resume (resets budget, errors, attempts)
-    else passed
-        F->>BR: submit_security_scan → advance_stage
-    end
-    F->>BR: submit_review(checklist, findings, ui_evidence)
-    alt review failed
-        BR->>BR: invalidate from build, enter build with feedback
-    end
-```
 
 ### Human-in-the-loop and collaboration
 
@@ -371,7 +296,7 @@ Build-Room/
 │   ├── agents/                  # Copilot agents: conductor, repo-scout, scoper, planner,
 │   │                            #   builder, fixer, reviewer, releaser
 │   ├── prompts/                 # kodem-security-scan.prompt.md (Fixer procedure)
-│   └── copilot-instructions.md  # Rules for every Build Room agent
+│   └── copilot-instructions.md  # Rules for every Collab DevSpace agent
 ├── .vscode/mcp.json             # MCP server registry used by the agents
 ├── docs/harness-policies.md     # Enforcement matrix, MCP servers, tool triggers
 ├── harness/                     # Python package (API, MCP, engine, storage, integrations)
@@ -530,9 +455,8 @@ uv run buildroom remove-member <name>
 
 | Role | Permissions |
 |---|---|
-| `viewer` | view, comment |
 | `builder` | view, comment, start_run, request_change, resume_run, approve_gate, approve_release |
-| `release_manager` | same as `builder` |
+| `release_manager` | Production Release |
 
 ---
 
@@ -640,36 +564,11 @@ There are no UI unit tests or end-to-end tests. The UI is checked with `npm run 
 
 ## Deployment
 
-### Docker
-
-The [Dockerfile](Dockerfile) has two stages:
-
-1. `node:22-slim` builds `ui/dist`. It needs an `.npmrc` build secret for `@ceridianhcm`.
-2. `python:3.12-slim` installs git, Node.js/npm (for JS target repos), gitleaks (`GITLEAKS_VERSION` build arg) and uv, then installs the project. It runs as the non-root user `buildroom` with `BUILDROOM_DATA_DIR=/data`, exposes `8080`, and runs `buildroom serve --host 0.0.0.0 --port 8080`.
-
-The healthcheck requests `http://localhost:8080/api/health`.
-
-```bash
-cp .env.example .env    # fill in values
-docker compose up -d --build
-docker compose exec buildroom buildroom add-member alice --role builder --email alice@example.com
-```
-
-[docker-compose.yml](docker-compose.yml) publishes `8080:8080`, loads `.env`, mounts `./data:/data` and uses `restart: unless-stopped`.
-
-The UI stage mounts the build secret `id=npmrc`. To build the image directly:
-
-```bash
-docker build --secret id=npmrc,src=$HOME/.npmrc -t buildroom .
-```
-
-With Compose, provide the same `npmrc` build secret (for example through a `secrets:` entry in a Compose override), because the committed [docker-compose.yml](docker-compose.yml) does not declare one.
-
 ### Production notes
 
 - Set `BUILDROOM_PUBLIC_URL` to the external URL so Teams links work.
 - Persist and back up `BUILDROOM_DATA_DIR`. It holds the database, events, artifacts and clones.
-- Put the server behind TLS. Build Room serves plain HTTP.
+- Put the server behind TLS. Collab DevSpace serves plain HTTP.
 - Limit sign-up with `BUILDROOM_SIGNUP_DOMAINS`.
 - No CI/CD pipeline is included.
 
