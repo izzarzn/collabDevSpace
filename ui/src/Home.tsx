@@ -6,7 +6,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "./api";
-import { Badge, Empty, ExternalLink, formatSize, InlineAlert, PageState, StatusBadge, TeamsLink, timeAgo } from "./components";
+import { Badge, Empty, ExternalLink, formatSize, InlineAlert, PageState, plural, StatusBadge, TeamsLink, timeAgo } from "./components";
 import { useMe, usePipeline, useSettings } from "./hooks";
 import type { LinkInput, RepoInput, RunStatus } from "./types";
 
@@ -342,7 +342,7 @@ function BuildHistory() {
                         <td><StatusBadge status={r.status} /></td>
                         <td>
                           <span className="evrCaptionText">{r.comments} message{r.comments === 1 ? "" : "s"}</span>
-                          {r.open_suggestions > 0 && <> <Badge tone="warning" label={`${r.open_suggestions} open`} /></>}
+                          {r.open_suggestions > 0 && <> <Badge tone="warning" label={plural(r.open_suggestions, "open suggestion")} /></>}
                         </td>
                         <td className="br-nowrap" title={r.updated_at}>{timeAgo(r.updated_at)}</td>
                         <td className="br-table__links" onClick={(e) => e.stopPropagation()}>

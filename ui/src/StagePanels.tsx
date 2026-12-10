@@ -5,7 +5,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useState, type ReactNode } from "react";
 import { api, artifactUrl, attachmentUrl, viewUrl } from "./api";
 import {
-  Badge, ExternalLink, FileRow, formatDate, formatDuration, formatSize, InlineAlert, type Tone,
+  Badge, ExternalLink, FileRow, formatDate, formatDuration, formatSize, InlineAlert, plural, sentenceCase, type Tone,
 } from "./components";
 import type { Me, RepoInput, RunEvent, RunView, SeverityCounts, StageView, VersionedEntry } from "./types";
 
@@ -107,7 +107,7 @@ function CheckList({ items }: { items: Record<string, boolean> | undefined }) {
       {entries.map(([key, ok]) => (
         <li key={key} className={ok ? "is-ok" : "is-bad"}>
           <Icon name={ok ? "check" : "x"} size="sm" fill={ok ? "--evr-content-status-success-default" : "--evr-content-status-error-default"} />
-          {key.replace(/_/g, " ")}
+          {sentenceCase(key)}
         </li>
       ))}
     </ul>
@@ -174,7 +174,7 @@ function RepoScanPanel({ view }: { view: RunView }) {
       <Box title="Base commit"><code>{p.base_sha ?? "Not recorded"}</code></Box>
       <Box title="Commands" wide>
         {p.commands && Object.keys(p.commands).length ? (
-          <dl className="br-facts">{Object.entries(p.commands).map(([k, v]) => <Fragment key={k}><dt>{k}</dt><dd>{v ? <code>{v}</code> : <span className="br-muted">none</span>}</dd></Fragment>)}</dl>
+          <dl className="br-facts">{Object.entries(p.commands).map(([k, v]) => <Fragment key={k}><dt>{k}</dt><dd>{v ? <code>{v}</code> : <span className="br-muted">None</span>}</dd></Fragment>)}</dl>
         ) : <Muted />}
       </Box>
       <Box title="Spec Kit readiness">
@@ -193,8 +193,8 @@ function ScopePanel({ view }: { view: RunView }) {
     <div className="br-box-grid">
       <Box title="Decision">
         <div className="br-inline-actions">
-          <Badge tone={s.decision === "proceed" ? "success" : s.decision === "ask" ? "warning" : "info"} label={s.decision ?? "pending"} />
-          <span className="evrCaptionText">{s.rounds_used ?? 0} question round(s)</span>
+          <Badge tone={s.decision === "proceed" ? "success" : s.decision === "ask" ? "warning" : "info"} label={sentenceCase(s.decision ?? "pending")} />
+          <span className="evrCaptionText">{plural(s.rounds_used ?? 0, "question round")}</span>
         </div>
       </Box>
       <Box title="7-point checklist"><CheckList items={s.checklist} /></Box>
@@ -225,7 +225,7 @@ function SpecPanel({ view }: { view: RunView }) {
           </Box>
           <Box title="Spec file"><code>{selected.path}</code><p className="evrCaptionText">{selected.status === "active" ? "Current version" : `Superseded by ${selected.superseded_by ?? "a newer version"}`}</p></Box>
           <Box title="Change requests">
-            {changes.length ? <ul className="br-plain-list">{changes.map((c) => <li key={c.id}>{c.text} <Badge tone={c.status === "open" ? "warning" : "success"} label={c.status} /></li>)}</ul> : <Muted>None.</Muted>}
+            {changes.length ? <ul className="br-plain-list">{changes.map((c) => <li key={c.id}>{c.text} <Badge tone={c.status === "open" ? "warning" : "success"} label={sentenceCase(c.status)} /></li>)}</ul> : <Muted>None.</Muted>}
           </Box>
         </div>
       )}
@@ -256,7 +256,7 @@ function PlanPanel({ view }: { view: RunView }) {
                   return (
                     <li key={c.id} className={tasks.length ? "is-ok" : "is-bad"}>
                       <Icon name={tasks.length ? "check" : "x"} size="sm" fill={tasks.length ? "--evr-content-status-success-default" : "--evr-content-status-error-default"} />
-                      <code>{c.id}</code> {tasks.length ? `covered by ${tasks.join(", ")}` : "not covered"}
+                      <code>{c.id}</code> {tasks.length ? `Covered by ${tasks.join(", ")}` : "Not covered"}
                     </li>
                   );
                 })}
@@ -285,7 +285,7 @@ function GatePanel({ view, stage, me }: { view: RunView; stage: StageView; me: M
               {history.map((a) => (
                 <tr key={a.id}>
                   <td className="br-nowrap">{formatDate(a.requested_at)}</td>
-                  <td><Badge tone={tone(a.status)} label={a.status} /></td>
+                  <td><Badge tone={tone(a.status)} label={sentenceCase(a.status)} /></td>
                   <td>{a.decided_by ?? "—"}</td>
                   <td>{a.comment ?? ""}</td>
                 </tr>
@@ -309,7 +309,7 @@ function BuildPanel({ view }: { view: RunView }) {
         {notes.length ? <ul className="br-notes">{notes.map((e) => <li key={e.id}><span>{String(e.payload.message ?? e.payload.summary ?? "Stage completed")}</span><small className="evrCaptionText">{formatDate(e.created_at)} · {e.actor}</small></li>)}</ul> : <Muted>No notes from the builder yet.</Muted>}
       </Box>
       <Box title="Feedback to address">
-        {feedback.length ? <ul className="br-plain-list">{feedback.map((f, i) => <li key={i}>{f.comment ?? "(no comment)"} <Badge tone={f.addressed ? "success" : "warning"} label={f.addressed ? "addressed" : "open"} /></li>)}</ul> : <Muted>None.</Muted>}
+        {feedback.length ? <ul className="br-plain-list">{feedback.map((f, i) => <li key={i}>{f.comment ?? "(no comment)"} <Badge tone={f.addressed ? "success" : "warning"} label={f.addressed ? "Addressed" : "Open"} /></li>)}</ul> : <Muted>None.</Muted>}
       </Box>
       <Box title={`Changed files (${files.length})`}>
         {files.length ? <ul className="br-changed-files">{files.map((f) => <li key={f.path}><Badge tone={f.status === "A" ? "success" : f.status === "D" ? "error" : "info"} label={f.status} /><code>{f.path}</code></li>)}</ul> : <Muted>Appears after the first quality check.</Muted>}
@@ -349,7 +349,7 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
             <div className="br-evidence-card">
               <div className="br-evidence-card__head"><HighlightedIcon id="ev-commit" iconName="branch" fill="blue" size="xs" /><span className="evrBodyText2 evrDemiBold">Commit</span></div>
               <strong className="evrHeading3"><code>{selected.sha.slice(0, 10)}</code></strong>
-              <span className="evrCaptionText">{selected.failed_attempts} failed attempt(s) so far</span>
+              <span className="evrCaptionText">{plural(selected.failed_attempts, "failed attempt")} so far</span>
             </div>
           </div>
           <Box title="Checks" wide>
@@ -360,7 +360,7 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
                   <tr key={r.name}>
                     <td>{r.name}</td>
                     <td>{r.policy ?? "—"}</td>
-                    <td><Badge tone={r.status === "passed" ? "success" : r.status === "skipped" ? "neutral" : "error"} label={`${r.status}${r.exit_code != null && r.status !== "passed" ? ` (${r.exit_code})` : ""}${r.reason ? ` · ${r.reason}` : ""}`} /></td>
+                    <td><Badge tone={r.status === "passed" ? "success" : r.status === "skipped" ? "neutral" : "error"} label={`${sentenceCase(r.status)}${r.exit_code != null && r.status !== "passed" ? ` (${r.exit_code})` : ""}${r.reason ? ` · ${r.reason}` : ""}`} /></td>
                     <td>{r.command ? <code>{r.command}</code> : "—"}</td>
                     <td className="br-nowrap">{r.duration_s != null ? `${r.duration_s.toFixed(1)}s` : "—"}</td>
                     <td>{r.log_ref ? <Button id={`log-${r.name}`} size="small" variant="tertiary" startIcon="view" label="View" onClick={() => onPreview(r.log_ref!, artifactUrl(view.run.id, r.log_ref!))} /> : "—"}</td>
@@ -578,7 +578,7 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
     <section className="br-approval" aria-labelledby="approval-title">
       <div className="br-approval__head">
         <HighlightedIcon id="approval-icon" iconName="approval" fill="yellow" size="sm" />
-        <div><p className="evrCaptionText evrDemiBold">APPROVAL NEEDED</p><h3 id="approval-title" className="evrHeading4">{stage?.title ?? pending.stage}</h3></div>
+        <div><p className="evrCaptionText evrDemiBold">Approval needed</p><h3 id="approval-title" className="evrHeading4">{stage?.title ?? pending.stage}</h3></div>
       </div>
       {pending.stage === "gate_spec" && spec && <ul>{spec.acceptance_criteria.map((c) => <li key={c.id}><code>{c.id}</code> {c.text}</li>)}</ul>}
       {pending.stage === "gate_plan" && plan && <ul>{plan.tasks.map((t) => <li key={t.id}><code>{t.id}</code> {t.title}</li>)}</ul>}
@@ -614,10 +614,10 @@ function StageLog({ events }: { events: RunEvent[] }) {
   if (!events.length) return null;
   return (
     <details className="br-stage__log">
-      <summary className="evrBodyText2">Stage record ({events.length} events)</summary>
+      <summary className="evrBodyText2">Stage record ({plural(events.length, "event")})</summary>
       <ol>
         {events.map((e) => (
-          <li key={e.id} className="evrBodyText2"><code>{e.type}</code> <span className="evrCaptionText">{formatDate(e.created_at)} · {e.actor}</span></li>
+          <li key={e.id} className="evrBodyText2">{sentenceCase(e.type)} <span className="evrCaptionText">{formatDate(e.created_at)} · {e.actor}</span></li>
         ))}
       </ol>
     </details>
