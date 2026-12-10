@@ -6,7 +6,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "./api";
-import { Badge, Empty, ExternalLink, formatSize, InlineAlert, PageState, plural, StatusBadge, TeamsLink, timeAgo } from "./components";
+import { Badge, Empty, ExternalLink, formatSize, InlineAlert, PageState, plural, StatusBadge, TeamsLink, timeAgo, titleCase, upperFirst } from "./components";
 import { useMe, usePipeline, useSettings } from "./hooks";
 import type { LinkInput, RepoInput, RunStatus } from "./types";
 
@@ -26,7 +26,7 @@ function PageOmnibar() {
         startSection={
           <div className="br-omnibar-title">
             <HighlightedIcon id="home-omnibar-icon" iconName="home" fill="blue" size="sm" />
-            <div><h1 className="evrHeading3">Build space</h1><p className="evrCaptionText">Describe a feature, attach its context, and follow every build</p></div>
+            <div><h1 className="evrHeading3">Build Space</h1><p className="evrCaptionText">Describe a feature, attach its context, and follow every build</p></div>
           </div>
         }
       />
@@ -134,7 +134,7 @@ function Composer() {
         <ContentContainerSection id="composer-body">
           <ContentContainerHeader
             id="composer-header"
-            title="What should we build?"
+            title="What Should We Build?"
             subtitle="The agents scope, plan, build, test and open a pull request. Your team approves every gate."
             media={<HighlightedIcon id="composer-icon" iconName="sparkle" fill="purple" size="md" />}
             mediaAlignment="top"
@@ -169,6 +169,7 @@ function Composer() {
 
             {attaching === "repo" && (
               <div className="br-attach-form br-repo-form">
+                <IconButton id="attach-repo-close" type="button" iconName="x" variant="tertiaryNeutral" ariaLabel="Close" className="br-repo-form__close" onClick={() => setAttaching(null)} />
                 <section className="br-repo-form__row" aria-labelledby="repo-target-title">
                   <h3 id="repo-target-title" className="evrBodyText1 evrDemiBold">Target repository <span className="br-required" aria-hidden="true">*</span>
                     <span className="evrCaptionText br-muted"> · code changes and the pull request go here</span></h3>
@@ -196,9 +197,6 @@ function Composer() {
                     </div>
                   </div>
                 </section>
-                <div className="br-inline-actions br-inline-actions--end">
-                  <Button id="attach-repo-done" type="button" variant="tertiary" size="small" label="Done" onClick={() => setAttaching(null)} />
-                </div>
               </div>
             )}
 
@@ -251,7 +249,7 @@ function Composer() {
 const STATUS_TABS: { id: "all" | RunStatus; label: string }[] = [
   { id: "all", label: "All" },
   { id: "active", label: "In progress" },
-  { id: "waiting_approval", label: "Waiting approval" },
+  { id: "waiting_approval", label: "Waiting for approval" },
   { id: "escalated", label: "Needs help" },
   { id: "completed", label: "Completed" },
 ];
@@ -280,7 +278,7 @@ function BuildHistory() {
   }, [focused, runs.data]);
 
   const stageTitle = useMemo(() => {
-    const titles = new Map(pipeline.data?.stages.map((s) => [s.id, s.title]) ?? []);
+    const titles = new Map(pipeline.data?.stages.map((s) => [s.id, titleCase(s.title)]) ?? []);
     return (id: string) => titles.get(id) ?? id;
   }, [pipeline.data]);
 
@@ -297,7 +295,7 @@ function BuildHistory() {
       <ContentContainerSection id="history-body">
         <ContentContainerHeader
           id="history-header"
-          title={`Build history (${list.length})`}
+          title={`Build History (${list.length})`}
           subtitle="Every feature build, its stage, discussion and pull request"
           media={<HighlightedIcon id="history-icon" iconName="list" fill="teal" size="md" />}
           mediaAlignment="top"
@@ -333,7 +331,7 @@ function BuildHistory() {
                     {filtered.map((r) => (
                       <tr key={r.id} id={`history-row-${r.id}`} className={r.id === focused ? "is-focused" : undefined} onClick={() => navigate(`/builds/${r.id}`)}>
                         <td>
-                          <Link className="br-table__title evrBodyText2 evrDemiBold" to={`/builds/${r.id}`} onClick={(e) => e.stopPropagation()}>{r.title}</Link>
+                          <Link className="br-table__title evrBodyText2 evrDemiBold" to={`/builds/${r.id}`} onClick={(e) => e.stopPropagation()}>{upperFirst(r.title)}</Link>
                           <div className="br-table__meta"><code className="evrCaptionText">{r.id}</code>{r.jira.map((k) => <Badge key={k} tone="neutral" label={k} />)}
                             {r.attachments > 0 && <span className="evrCaptionText">{r.attachments} file{r.attachments > 1 ? "s" : ""}</span>}</div>
                         </td>

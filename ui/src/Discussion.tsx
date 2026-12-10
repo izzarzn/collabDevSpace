@@ -1,11 +1,14 @@
 import { Avatar, Button, HighlightedIcon, Icon, SegmentedButton, SegmentedButtonGroup, TextArea, TextField } from "@ceridianhcm/components";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useState, type FormEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent } from "react";
 import { api } from "./api";
-import { Empty, formatDate, initials, InlineAlert, SuggestionBadge, TeamsLink } from "./components";
+import { Empty, formatDate, initials, InlineAlert, SuggestionBadge } from "./components";
 import type { DiscussionItem, DiscussionKind, Me, RunEvent, RunView, SuggestionDecision } from "./types";
 
 type Entry = { kind: "item"; at: string; item: DiscussionItem } | { kind: "teams"; at: string; event: RunEvent };
+
+const dayLabel = (at: string) => new Date(at).toLocaleDateString(undefined, { dateStyle: "medium" });
+const timeLabel = (at: string) => new Date(at).toLocaleTimeString(undefined, { timeStyle: "short" });
 
 function SuggestionControls({ runId, item }: { runId: string; item: DiscussionItem }) {
   const client = useQueryClient();
@@ -31,18 +34,14 @@ function SuggestionControls({ runId, item }: { runId: string; item: DiscussionIt
           <div className="br-inline-actions">
             <Button id={`${id}-reject-confirm`} size="small" variant="primary" label="Reject" disabled={!note.trim() || decide.isPending}
               onClick={() => decide.mutate({ decision: "rejected", note })} />
-            <Button id={`${id}-reject-cancel`} size="small" variant="tertiaryNeutral" label="Cancel" onClick={() => setRejecting(false)} />
+            <Button id={`${id}-reject-cancel`} size="small" variant="secondary" label="Cancel" onClick={() => setRejecting(false)} />
           </div>
         </div>
       ) : (
         <div className="br-inline-actions">
-          <Button id={`${id}-approve`} size="small" variant="primary" startIcon="check" label="Approve and replan" disabled={decide.isPending}
+          <Button id={`${id}-approve`} size="small" variant="primary" startIcon="check" label="Approve" disabled={decide.isPending}
             onClick={() => decide.mutate({ decision: "approved", note: "" })} />
-          {item.status === "proposed" && (
-            <Button id={`${id}-progress`} size="small" variant="secondaryNeutral" startIcon="inProgress" label="In progress" disabled={decide.isPending}
-              onClick={() => decide.mutate({ decision: "in_progress", note: "" })} />
-          )}
-          <Button id={`${id}-reject`} size="small" variant="tertiaryNeutral" startIcon="x" label="Reject" disabled={decide.isPending}
+          <Button id={`${id}-reject`} size="small" variant="secondary" startIcon="x" label="Reject" disabled={decide.isPending}
             onClick={() => setRejecting(true)} />
         </div>
       )}
@@ -51,50 +50,48 @@ function SuggestionControls({ runId, item }: { runId: string; item: DiscussionIt
   );
 }
 
-function ItemCard({ item, runId, isOwner }: { item: DiscussionItem; runId: string; isOwner: boolean }) {
+function ItemCard({ item, runId, isOwner, mine }: { item: DiscussionItem; runId: string; isOwner: boolean; mine: boolean }) {
   const suggestion = item.kind === "suggestion";
   return (
-    <li className={`br-message${suggestion ? " br-message--suggestion" : ""}`}>
-      <Avatar id={`avatar-${item.id}`} size="sm" initials={initials(item.by)} title={item.by} />
-      <div className="br-message__body">
-        <div className="br-message__meta">
-          <strong className="evrBodyText2 evrDemiBold">{item.by}</strong>
-          {suggestion && <span className="br-message__kind evrCaptionText"><Icon name="sparkle" size="sm" />Suggestion #{item.id}</span>}
-          <time className="evrCaptionText" dateTime={item.at}>{formatDate(item.at)}</time>
-          {suggestion && item.status && <SuggestionBadge status={item.status} />}
+    <li className={`br-message${mine ? " br-message--mine" : ""}`}>
+      {!mine && <Avatar id={`avatar-${item.id}`} size="sm" initials={initials(item.by)} title={item.by} />}
+      <div className="br-message__stack">
+        <span className="br-message__meta evrCaptionText">
+          {!mine && <strong>{item.by}</strong>}
+          <time dateTime={item.at} title={formatDate(item.at)}>{timeLabel(item.at)}</time>
+        </span>
+        <div className="br-message__bubble">
+          {suggestion && (
+            <span className="br-message__kind evrCaptionText">
+              <Icon name="sparkle" size="sm" fill="--evr-content-primary-lowemp" />Suggestion #{item.id}
+              {item.status && <SuggestionBadge status={item.status} />}
+            </span>
+          )}
+          <p className="br-message__text evrBodyText2">{item.text}</p>
+          {suggestion && item.note && (
+            <p className="br-message__note evrCaptionText" title={item.decided_at ? formatDate(item.decided_at) : undefined}>“{item.note}”</p>
+          )}
+          {suggestion && isOwner && <SuggestionControls runId={runId} item={item} />}
         </div>
-        <p className="br-message__text evrBodyText2">{item.text}</p>
-        {suggestion && item.decided_by && (
-          <p className="br-message__decision evrCaptionText">
-            {item.status === "in_progress" ? "Picked up" : item.status === "approved" ? "Approved" : "Rejected"} by {item.decided_by}
-            {item.decided_at ? ` · ${formatDate(item.decided_at)}` : ""}
-            {item.note ? ` · “${item.note}”` : ""}
-            {item.status === "approved" ? " · the plan is being rebuilt" : ""}
-          </p>
-        )}
-        {suggestion && isOwner && <SuggestionControls runId={runId} item={item} />}
       </div>
     </li>
   );
 }
 
-function TeamsCard({ event, teamsUrl }: { event: RunEvent; teamsUrl: string | null | undefined }) {
+function TeamsCard({ event }: { event: RunEvent }) {
   return (
     <li className="br-message br-message--system">
       <HighlightedIcon id={`teams-${event.id}`} iconName="chatBubbles" fill="blue" size="xs" />
-      <div className="br-message__body">
-        <div className="br-message__meta">
-          <strong className="evrBodyText2 evrDemiBold">Teams notification</strong>
-          <time className="evrCaptionText" dateTime={event.created_at}>{formatDate(event.created_at)}</time>
-          <TeamsLink url={teamsUrl} />
-        </div>
-        <p className="br-message__text evrBodyText2"><strong>{String(event.payload.title ?? "")}</strong>{event.payload.subtitle ? ` · ${String(event.payload.subtitle)}` : ""}</p>
-      </div>
+      <span className="evrCaptionText">
+        <span className="br-sr-only">Teams notification: </span>
+        <strong>{String(event.payload.title ?? "")}</strong>{event.payload.subtitle ? ` · ${String(event.payload.subtitle)}` : ""}
+        {" · "}<time dateTime={event.created_at} title={formatDate(event.created_at)}>{timeLabel(event.created_at)}</time>
+      </span>
     </li>
   );
 }
 
-export function Discussion({ view, me, teamsUrl }: { view: RunView; me: Me; teamsUrl: string | null | undefined }) {
+export function Discussion({ view, me }: { view: RunView; me: Me }) {
   const client = useQueryClient();
   const run = view.run;
   const isOwner = run.owner === me.name;
@@ -118,6 +115,12 @@ export function Discussion({ view, me, teamsUrl }: { view: RunView; me: Me; team
     ...view.events.filter((e) => e.type === "teams_notified").map((event) => ({ kind: "teams" as const, at: event.created_at, event })),
   ].sort((a, b) => a.at.localeCompare(b.at));
 
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [entries.length]);
+
   function submit(event: FormEvent) {
     event.preventDefault();
     if (text.trim()) post.mutate();
@@ -125,20 +128,30 @@ export function Discussion({ view, me, teamsUrl }: { view: RunView; me: Me; team
 
   return (
     <section className="br-discussion" aria-label="Discussion">
-      <div className="br-discussion__head">
-        <p className="evrCaptionText">
-          {isOwner ? "You own this build: comment here, and approve or reject the team's suggestions. Approving rebuilds the plan." : `Only the owner (${run.owner}) can approve or reject suggestions.`}
-        </p>
+      <div className="br-discussion__scroll" ref={scrollRef}>
+        <div className="br-discussion__head">
+          <p className="evrCaptionText">
+            {isOwner ? "You own this build: comment here, and approve or reject the team's suggestions. Approving rebuilds the plan." : `Only the owner (${run.owner}) can approve or reject suggestions.`}
+          </p>
+        </div>
+        {entries.length === 0 ? (
+          <Empty title="No messages yet" subtitle="Start the discussion below." />
+        ) : (
+          <ul className="br-messages">
+            {entries.map((e, i) => {
+              const day = dayLabel(e.at);
+              return (
+                <Fragment key={e.kind === "item" ? `i${e.item.id}` : `t${e.event.id}`}>
+                  {(i === 0 || dayLabel(entries[i - 1].at) !== day) && <li className="br-messages__day evrCaptionText">{day}</li>}
+                  {e.kind === "item"
+                    ? <ItemCard item={e.item} runId={run.id} isOwner={isOwner} mine={e.item.by === me.name} />
+                    : <TeamsCard event={e.event} />}
+                </Fragment>
+              );
+            })}
+          </ul>
+        )}
       </div>
-      {entries.length === 0 ? (
-        <Empty title="No messages yet" subtitle="Start the discussion below." />
-      ) : (
-        <ul className="br-messages">
-          {entries.map((e) => e.kind === "item"
-            ? <ItemCard key={`i${e.item.id}`} item={e.item} runId={run.id} isOwner={isOwner} />
-            : <TeamsCard key={`t${e.event.id}`} event={e.event} teamsUrl={teamsUrl} />)}
-        </ul>
-      )}
       {canPost && (
         <form className="br-discussion__composer" onSubmit={submit}>
           {!isOwner && (

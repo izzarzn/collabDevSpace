@@ -1,10 +1,10 @@
-import { Button, ContentContainer, ContentContainerHeader, ContentContainerSection, Divider, EverestProvider, HighlightedIcon, Icon, IconButton, Tag, TextField } from "@ceridianhcm/components";
+import { Button, ContentContainer, ContentContainerHeader, ContentContainerSection, EverestProvider, HighlightedIcon, Icon, IconButton, TextField } from "@ceridianhcm/components";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { useEffect, useState, type FormEvent } from "react";
 import { HashRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { api, session, SIGNED_OUT } from "./api";
 import { BuildDetail } from "./BuildDetail";
-import { CopyButton, InlineAlert, ProfileMenu, timeAgo } from "./components";
+import { CopyButton, InlineAlert, ProfileMenu, timeAgo, upperFirst } from "./components";
 import { Home } from "./Home";
 import { useLiveEvents, useMe } from "./hooks";
 
@@ -71,11 +71,11 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
               />
               <div className="br-stack">
                 <InlineAlert tone="warning">
-                  This VS Code agent token is shown only once. Copy it into your Build Room MCP settings if you run agents.
+                  This VS Code agent token is shown only once. Copy it into the "buildroom" MCP server settings in VS Code if you run agents.
                 </InlineAlert>
                 <code className="br-token">{created.agentToken}</code>
                 <CopyButton text={created.agentToken} label="Copy agent token" />
-                <Button id="signup-continue" variant="primary" label="Continue to Build space" onClick={onSignedIn} fullWidth />
+                <Button id="signup-continue" variant="primary" label="Continue to Build Space" onClick={onSignedIn} fullWidth />
               </div>
             </ContentContainerSection>
           </ContentContainer>
@@ -91,9 +91,9 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           <ContentContainerSection id="signin-body">
             <ContentContainerHeader
               id="signin-header"
-              title={signup ? "Create your Build Room account" : "Sign in to Build Room"}
+              title={signup ? "Create Your Collaborative DevSpace Account" : "Sign In to Collaborative DevSpace"}
               subtitle="Dayforce agentic feature builds"
-              media={<HighlightedIcon id="signin-icon" iconName="rocketship" fill="blue" size="md" />}
+              media={<HighlightedIcon id="signin-icon" iconName="people" fill="blue" size="md" />}
               mediaAlignment="top"
             />
             <div className="br-stack">
@@ -140,7 +140,7 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                 fullWidth
               />
               <p className="br-signin__switch evrBodyText2">
-                {signup ? "Already have an account?" : "New to Build Room?"}
+                {signup ? "Already have an account?" : "New to Collaborative DevSpace?"}
                 <Button
                   id="signin-switch"
                   variant="tertiary"
@@ -164,11 +164,11 @@ function RecentBuilds() {
   const list = (runs.data ?? []).slice().sort((a, b) => b.created_at.localeCompare(a.created_at));
   const [expanded, setExpanded] = useState(true);
   return (
-    <nav className="br-recent" aria-label="Recent builds">
+    <nav className="br-recent" aria-label="Recent Builds">
       <button type="button" className="br-nav__item br-recent__toggle" aria-expanded={expanded} aria-controls="recent-builds-list"
         onClick={() => setExpanded(!expanded)}>
         <HighlightedIcon id="recent-builds-icon" iconName="timeUndo" fill="blue" size="sm" shape="square" />
-        <span className="br-recent__label">Recent builds</span>
+        <span className="br-recent__label">Recent Builds</span>
         <Icon name={expanded ? "chevronUp" : "chevronDown"} size="sm" fill={expanded ? "--evr-interactive-primary-default" : undefined} />
       </button>
       {expanded && (list.length ? (
@@ -176,8 +176,8 @@ function RecentBuilds() {
           {list.map((r) => (
             <li key={r.id}>
               <Link to={`/?build=${encodeURIComponent(r.id)}`} className={`br-recent__item evrBodyText2${focused === r.id ? " is-active" : ""}`}
-                aria-current={focused === r.id ? "true" : undefined} title={`${r.title} · ${timeAgo(r.created_at)}`}>
-                {r.title}
+                aria-current={focused === r.id ? "true" : undefined} title={`${upperFirst(r.title)} · ${timeAgo(r.created_at)}`}>
+                {upperFirst(r.title)}
               </Link>
             </li>
           ))}
@@ -189,7 +189,7 @@ function RecentBuilds() {
 
 function Shell() {
   const me = useMe();
-  const live = useLiveEvents();
+  useLiveEvents();
   const [navOpen, setNavOpen] = useState(false);
 
   return (
@@ -199,25 +199,20 @@ function Shell() {
           <IconButton id="nav-toggle" iconName="menu" variant="tertiaryNeutral" size="large"
             ariaLabel={navOpen ? "Hide navigation" : "Show navigation"} ariaExpanded={navOpen} ariaControls="app-nav"
             onClick={() => setNavOpen(!navOpen)} />
-          <Link className="br-brand" to="/" aria-label="Build Room home">
-            <HighlightedIcon id="brand-icon" iconName="rocketship" fill="blue" size="sm" />
-            <span className="evrHeading3">Build Room</span>
+          <Link className="br-brand" to="/" aria-label="Collaborative DevSpace home">
+            <HighlightedIcon id="brand-icon" iconName="people" fill="blue" size="sm" />
+            <span className="evrHeading3">CollabDevSpace</span>
           </Link>
-          <Divider vertical variant="lowEmp" className="br-header__divider" />
-          <span className="br-header__product evrBodyText1 br-muted">Dayforce</span>
         </div>
         <div className="br-header__end">
-          <span role="status">
-            <Tag id="live-status" label={live ? "Live updates on" : "Connecting…"} status={live ? "success" : "default"} startIcon="broadcast" />
-          </span>
           {me.data && <ProfileMenu me={me.data} />}
         </div>
       </header>
       <div className={`br-shell${navOpen ? "" : " br-shell--nav-hidden"}`}>
-        <aside id="app-nav" className="br-nav-rail" aria-label="Build Room" hidden={!navOpen}>
+        <aside id="app-nav" className="br-nav-rail" aria-label="Collaborative DevSpace" hidden={!navOpen}>
           <nav className="br-nav" aria-label="Main navigation">
             <NavLink end to="/" className={({ isActive }) => `br-nav__item${isActive ? " is-active" : ""}`}>
-              <Icon name="home" size="md" />Build space
+              <Icon name="home" size="md" />Build Space
             </NavLink>
           </nav>
           <RecentBuilds />
@@ -226,7 +221,7 @@ function Shell() {
           <Routes>
             <Route path="/" element={<Home />} />
             <Route path="/builds/:id" element={<BuildDetail />} />
-            <Route path="*" element={<div className="br-page-state"><h1 className="evrHeading2">Page not found</h1><Link className="evrHyperlink" to="/">Back to Build space</Link></div>} />
+            <Route path="*" element={<div className="br-page-state"><h1 className="evrHeading2">Page Not Found</h1><Link className="evrHyperlink" to="/">Back to Build Space</Link></div>} />
           </Routes>
         </main>
       </div>

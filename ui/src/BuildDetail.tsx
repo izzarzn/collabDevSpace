@@ -5,59 +5,19 @@ import {
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
-import { api, artifactUrl, attachmentUrl, viewUrl } from "./api";
+import { api, artifactUrl, attachmentUrl } from "./api";
 import {
-  CopyButton, Empty, ExternalLink, FileRow, capitalize, formatSize, initials, PageState, PreviewDialog, safeHref, sentenceCase, StatusBadge, TeamsLink, timeAgo,
+  CopyButton, Empty, ExternalLink, FileRow, capitalize, formatSize, initials, PageState, PreviewDialog, safeHref, StatusBadge, timeAgo, upperFirst,
 } from "./components";
 import { Discussion } from "./Discussion";
+import { actorLabel, describeEvent } from "./events";
+import { REPORTS, ReportRow } from "./Report";
 import { useManifest, useMe, useSettings } from "./hooks";
 import { StagePanel, type Preview } from "./StagePanels";
 import type { Manifest, Me, RunEvent, RunView } from "./types";
 import { defaultStage, type SideView, STEPS, StepHeader, stepOf, SubStageTabs, WorkflowNav } from "./Workflow";
 
 const TEXT_TYPES = new Set(["md", "txt", "json", "csv", "yaml", "yml", "log", "feature"]);
-
-const GATES: Record<string, string> = { gate_spec: "spec approval", gate_plan: "plan approval", gate_release: "release approval" };
-const gateName = (gate: unknown) => GATES[String(gate)] ?? String(gate ?? "").replace(/_/g, " ");
-
-const DESCRIBE: Record<string, (p: Record<string, any>) => string> = {
-  run_started: () => "build started",
-  stage_started: (p) => `stage started: ${p.title ?? ""}`,
-  stage_completed: (p) => `stage completed${p.summary ? `: ${p.summary}` : ""}`,
-  repo_scanned: (p) => `repo scanned: ${(p.stack ?? []).join(", ")}`,
-  conventions_recorded: () => "repo conventions recorded",
-  feature_context_retrieved: (p) => `Knowledge Graph: ${p.status}${p.files_verified != null ? `, ${p.files_verified} files verified` : ""}${p.reason ? ` (${p.reason})` : ""}`,
-  feature_context_recorded: (p) => `feature context recorded from ${p.source}: ${p.files?.length ?? 0} files, ${p.files_inspected} inspected`,
-  scope_assessed: (p) => `scope check: ${sentenceCase(String(p.decision ?? ""))}`,
-  clarifications_recorded: () => "clarifications recorded",
-  spec_submitted: (p) => `spec submitted (${p.acceptance_criteria?.length ?? 0} criteria)`,
-  plan_submitted: (p) => `plan submitted (${p.tasks?.length ?? 0} tasks)`,
-  approval_requested: (p) => `approval requested: ${gateName(p.gate)}`,
-  approval_approved: (p) => `approved: ${gateName(p.gate)}`,
-  approval_rejected: (p) => `rejected: ${gateName(p.gate)}${p.comment ? ` - ${p.comment}` : ""}`,
-  checks_started: (p) => `checks started (attempt ${p.attempt ?? "?"}): ${(p.checks ?? []).map((c: { name: string; command: string | null }) => c.command ? c.name : `${c.name} (not detected)`).join(", ")}`,
-  check_step: (p) => `check ${p.name}: ${p.status}${p.reason ? ` (${p.reason})` : ""}${p.duration_s ? ` in ${Number(p.duration_s).toFixed(1)}s` : ""}`,
-  checks_completed: (p) => `checks ${p.passed ? "passed" : "failed"} (attempt ${p.attempt})`,
-  security_baseline_recorded: (p) => `KODEM baseline: ${p.counts?.critical ?? 0} critical, ${p.counts?.high ?? 0} high`,
-  security_passed: () => "KODEM scan passed (no new blocking findings)",
-  security_failed: (p) => `KODEM scan failed: ${(p.blocking ?? []).length} new blocking finding(s)`,
-  entries_superseded: (p) => `superseded ${(p.entries ?? []).join(", ")}`,
-  review_passed: () => "AI review passed",
-  review_failed: () => "AI review found issues",
-  pull_request_recorded: (p) => `pull request #${p.number} recorded`,
-  change_requested: () => "change requested",
-  discussion_posted: (p) => `${p.kind === "suggestion" ? "suggestion" : "comment"} posted`,
-  suggestion_decided: (p) => `suggestion #${p.item_id} ${String(p.decision).replace(/_/g, " ")}`,
-  attachment_added: (p) => `file attached: ${p.name}`,
-  run_escalated: (p) => `escalated: ${p.reason}`,
-  run_resumed: () => "build resumed",
-  run_completed: () => "build completed",
-  agent_note: (p) => String(p.message ?? ""),
-  action_blocked: (p) => `blocked: ${p.action}`,
-  teams_notified: (p) => `Teams notified: ${p.title}`,
-  teams_failed: () => "Teams notification failed",
-  teams_gave_up: () => "Teams notification gave up",
-};
 
 function Activity({ events }: { events: RunEvent[] }) {
   if (!events.length) return <Empty title="No activity yet" />;
@@ -69,8 +29,8 @@ function Activity({ events }: { events: RunEvent[] }) {
             ? <Avatar id={`act-${e.id}`} size="xs" initials={initials(e.actor)} title={e.actor} />
             : <span className="br-activity__icon" aria-hidden><Icon name={e.actor_kind === "agent" ? "bots" : "settings"} size="sm" /></span>}
           <div>
-            <strong className="evrBodyText2 evrDemiBold">{e.actor}</strong>
-            <p className="evrCaptionText">{capitalize((DESCRIBE[e.type] ?? (() => e.type.replace(/_/g, " ")))(e.payload ?? {}))}</p>
+            <strong className="evrBodyText2 evrDemiBold">{actorLabel(e)}</strong>
+            <p className="evrCaptionText">{capitalize(describeEvent(e))}</p>
             <small className="evrCaptionText br-muted" title={e.created_at}>{timeAgo(e.created_at)}</small>
           </div>
         </li>
@@ -85,8 +45,7 @@ function Evidence({ view, manifest, onPreview }: { view: RunView; manifest: Mani
     <div className="br-evidence">
       <h3 className="evrHeading4">Reports</h3>
       <ul className="br-file-list">
-        <FileRow name="stakeholder_summary.md" url={viewUrl(view.run.id, "stakeholder_summary.md")} onPreview={onPreview} />
-        <FileRow name="dev_report.md" url={viewUrl(view.run.id, "dev_report.md")} onPreview={onPreview} />
+        {REPORTS.map((r) => <ReportRow key={r.file} runId={view.run.id} report={r} />)}
       </ul>
       <h3 className="evrHeading4">Artifacts</h3>
       {manifest?.artifacts.length ? (
@@ -124,14 +83,12 @@ function EscalationBanner({ view, me }: { view: RunView; me: Me }) {
 
 function SummaryStrip({ view }: { view: RunView }) {
   const run = view.run;
-  const checks = run.data.checks;
-  const latest = Array.isArray(checks) ? checks[checks.length - 1] : undefined;
   return (
     <dl className="br-summary-strip">
       <div><dt className="evrCaptionText">Repository</dt><dd className="evrBodyText2"><Icon name="branch" size="sm" /><ExternalLink href={run.repo_url}>{run.repo_url.replace(/^https:\/\//, "")}</ExternalLink></dd></div>
       <div><dt className="evrCaptionText">Base branch</dt><dd className="evrBodyText2"><code>{run.base_branch}</code></dd></div>
-      <div><dt className="evrCaptionText">Base SHA</dt><dd className="evrBodyText2"><code>{run.data.repo_profile?.base_sha?.slice(0, 12) ?? "Not analyzed"}</code></dd></div>
-      <div><dt className="evrCaptionText">Latest source</dt><dd className="evrBodyText2"><code>{latest?.sha?.slice(0, 12) ?? "No commits checked"}</code></dd></div>
+      <div><dt className="evrCaptionText">Owner</dt><dd className="evrBodyText2">{run.owner}</dd></div>
+      <div><dt className="evrCaptionText">Build ID</dt><dd className="evrBodyText2"><code>{run.id}</code></dd></div>
       <div><dt className="evrCaptionText">Updated</dt><dd className="evrBodyText2" title={run.updated_at}>{timeAgo(run.updated_at)}</dd></div>
     </dl>
   );
@@ -191,11 +148,8 @@ export function BuildDetail() {
                 id="build-omnibar"
                 startSection={
                   <div className="br-omnibar-title">
-                    <IconButton id="build-back" iconName="arrowLeft" variant="secondaryNeutral" ariaLabel="Back to Build space" onClick={() => navigate("/")} />
-                    <div>
-                      <h1 className="evrHeading3">{run.title}</h1>
-                      <p className="evrCaptionText"><code>{run.id}</code> · Owner {run.owner} · <code>{run.branch}</code></p>
-                    </div>
+                    <IconButton id="build-back" iconName="arrowLeft" variant="secondaryNeutral" ariaLabel="Back to Build Space" onClick={() => navigate("/")} />
+                    <h1 className="evrHeading3">{upperFirst(run.title)}</h1>
                   </div>
                 }
                 endSection={
@@ -205,7 +159,6 @@ export function BuildDetail() {
                       <Button id="build-pr" variant="secondary" size="small" endIcon="linkNewWindow" label={`PR #${run.data.pull_request.number}`}
                         onClick={() => window.open(run.data.pull_request!.url, "_blank", "noopener,noreferrer")} />
                     )}
-                    <TeamsLink url={teamsUrl} label="Open Teams channel for notifications" />
                   </div>
                 }
               />
@@ -236,12 +189,12 @@ export function BuildDetail() {
                   <div className="br-workflow__main-inner br-step-panel" key={sideView ?? selectedStep.id}>
                     {sideView === "activity" ? (
                       <>
-                        <header className="br-step-head"><h2 className="evrHeading2">Activity log</h2></header>
+                        <header className="br-step-head"><h2 className="evrHeading3">Activity Log</h2></header>
                         <Activity events={v.events} />
                       </>
                     ) : sideView === "evidence" ? (
                       <>
-                        <header className="br-step-head"><h2 className="evrHeading2">Evidence</h2></header>
+                        <header className="br-step-head"><h2 className="evrHeading3">Evidence</h2></header>
                         <Evidence view={v} manifest={manifest} onPreview={openPreview} />
                       </>
                     ) : (
@@ -258,18 +211,18 @@ export function BuildDetail() {
                 {chatOpen && (
                   <section id="discussion-window" className="br-chat" aria-label="Discussion">
                     <header className="br-chat__head">
-                      <h2 className="evrHeading4">{open ? `Discussion (${open})` : "Discussion"}</h2>
+                      <h2 className="evrHeading3">{open ? `Discussion (${open})` : "Discussion"}</h2>
                       <div className="br-chat__actions">
                         {safeHref(teamsUrl) && (
                           <ExternalLink href={teamsUrl} className="br-chat__teams evrBodyText2">
-                            <Icon name="chatBubbles" size="sm" />Teams channel<Icon name="linkNewWindow" size="sm" />
+                            Teams channel<Icon name="linkNewWindow" size="sm" />
                           </ExternalLink>
                         )}
                         <IconButton id="discussion-close" iconName="x" variant="tertiaryNeutral" size="small" ariaLabel="Close discussion" onClick={() => setChatOpen(false)} />
                       </div>
                     </header>
                     <div className="br-chat__body">
-                      <Discussion view={v} me={me.data} teamsUrl={teamsUrl} />
+                      <Discussion view={v} me={me.data} />
                     </div>
                   </section>
                 )}

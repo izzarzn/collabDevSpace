@@ -17,7 +17,7 @@ const TAG_STATUS: Record<Tone, TTagStatus> = { success: "success", info: "info",
 
 const RUN_STATUS: Record<RunStatus, { label: string; tone: Tone }> = {
   active: { label: "In progress", tone: "info" },
-  waiting_approval: { label: "Waiting approval", tone: "warning" },
+  waiting_approval: { label: "Waiting for approval", tone: "warning" },
   escalated: { label: "Needs help", tone: "error" },
   completed: { label: "Completed", tone: "success" },
 };
@@ -43,6 +43,14 @@ export function capitalize(value: string): string {
 export function plural(count: number, word: string, many = `${word}s`): string {
   return `${count} ${count === 1 ? word : many}`;
 }
+
+export const upperFirst = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
+
+const MINOR_WORDS = new Set(["a", "an", "and", "as", "at", "but", "by", "for", "in", "nor", "of", "on", "or", "the", "to", "via"]);
+/** Title Case for navigation, page and section titles (Dayforce menus), e.g. "Plan and tasks" -> "Plan and Tasks". */
+export const titleCase = (value: string) =>
+  value.replace(/[A-Za-z][\w'’-]*/g, (word, offset: number) =>
+    offset > 0 && MINOR_WORDS.has(word.toLowerCase()) ? word.toLowerCase() : word.charAt(0).toUpperCase() + word.slice(1));
 
 export function Badge({ tone, label }: { tone: Tone; label: string }) {
   return <Tag id={useEvrId("tag")} label={label} status={TAG_STATUS[tone]} />;
@@ -177,7 +185,7 @@ export function ProfileMenu({ me }: { me: Me }) {
         transformOrigin={{ vertical: "top", horizontal: "right" }} offset={{ vertical: "1.25rem", horizontal: "0.75rem" }}>
         <PopoverHeader id={`${id}-header`} className="br-profile__header" closeButtonAriaLabel="Close my account"
           onCloseButtonClick={() => setOpen(false)}>
-          <span className="br-profile__eyebrow evrCaptionText evrDemiBold"><Icon name="profile" size="sm" />My account</span>
+          <span className="br-profile__eyebrow evrCaptionText evrDemiBold"><Icon name="profile" size="sm" />My Account</span>
         </PopoverHeader>
         <PopoverBody id={`${id}-body`} className="br-profile__body">
           <div className="br-profile__identity">

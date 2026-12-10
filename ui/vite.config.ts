@@ -11,5 +11,7 @@ export default defineConfig({
       "/preview": { target: "http://localhost:8080", changeOrigin: true },
     },
   },
+  // pdfmake is lazy-loaded; pre-bundle it so the first "Download PDF" click doesn't reload the page in dev.
+  optimizeDeps: { include: ["pdfmake/build/pdfmake"] },
   build: { outDir: "dist", emptyOutDir: true },
 });
