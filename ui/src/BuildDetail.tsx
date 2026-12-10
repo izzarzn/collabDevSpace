@@ -7,7 +7,7 @@ import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, artifactUrl, attachmentUrl, viewUrl } from "./api";
 import {
-  CopyButton, Empty, ExternalLink, FileRow, formatSize, initials, PageState, PreviewDialog, safeHref, StatusBadge, TeamsLink, timeAgo,
+  CopyButton, Empty, ExternalLink, FileRow, capitalize, formatSize, initials, PageState, PreviewDialog, safeHref, sentenceCase, StatusBadge, TeamsLink, timeAgo,
 } from "./components";
 import { Discussion } from "./Discussion";
 import { useManifest, useMe, useSettings } from "./hooks";
@@ -17,6 +17,9 @@ import { defaultStage, type SideView, STEPS, StepHeader, stepOf, SubStageTabs, W
 
 const TEXT_TYPES = new Set(["md", "txt", "json", "csv", "yaml", "yml", "log", "feature"]);
 
+const GATES: Record<string, string> = { gate_spec: "spec approval", gate_plan: "plan approval", gate_release: "release approval" };
+const gateName = (gate: unknown) => GATES[String(gate)] ?? String(gate ?? "").replace(/_/g, " ");
+
 const DESCRIBE: Record<string, (p: Record<string, any>) => string> = {
   run_started: () => "build started",
   stage_started: (p) => `stage started: ${p.title ?? ""}`,
@@ -25,13 +28,13 @@ const DESCRIBE: Record<string, (p: Record<string, any>) => string> = {
   conventions_recorded: () => "repo conventions recorded",
   feature_context_retrieved: (p) => `Knowledge Graph: ${p.status}${p.files_verified != null ? `, ${p.files_verified} files verified` : ""}${p.reason ? ` (${p.reason})` : ""}`,
   feature_context_recorded: (p) => `feature context recorded from ${p.source}: ${p.files?.length ?? 0} files, ${p.files_inspected} inspected`,
-  scope_assessed: (p) => `scope check: ${p.decision}`,
+  scope_assessed: (p) => `scope check: ${sentenceCase(String(p.decision ?? ""))}`,
   clarifications_recorded: () => "clarifications recorded",
   spec_submitted: (p) => `spec submitted (${p.acceptance_criteria?.length ?? 0} criteria)`,
   plan_submitted: (p) => `plan submitted (${p.tasks?.length ?? 0} tasks)`,
-  approval_requested: (p) => `approval requested: ${p.gate}`,
-  approval_approved: (p) => `approved: ${p.gate}`,
-  approval_rejected: (p) => `rejected: ${p.gate} - ${p.comment}`,
+  approval_requested: (p) => `approval requested: ${gateName(p.gate)}`,
+  approval_approved: (p) => `approved: ${gateName(p.gate)}`,
+  approval_rejected: (p) => `rejected: ${gateName(p.gate)}${p.comment ? ` - ${p.comment}` : ""}`,
   checks_started: (p) => `checks started (attempt ${p.attempt ?? "?"}): ${(p.checks ?? []).map((c: { name: string; command: string | null }) => c.command ? c.name : `${c.name} (not detected)`).join(", ")}`,
   check_step: (p) => `check ${p.name}: ${p.status}${p.reason ? ` (${p.reason})` : ""}${p.duration_s ? ` in ${Number(p.duration_s).toFixed(1)}s` : ""}`,
   checks_completed: (p) => `checks ${p.passed ? "passed" : "failed"} (attempt ${p.attempt})`,
@@ -44,7 +47,7 @@ const DESCRIBE: Record<string, (p: Record<string, any>) => string> = {
   pull_request_recorded: (p) => `pull request #${p.number} recorded`,
   change_requested: () => "change requested",
   discussion_posted: (p) => `${p.kind === "suggestion" ? "suggestion" : "comment"} posted`,
-  suggestion_decided: (p) => `suggestion #${p.item_id} ${String(p.decision).replace("_", " ")}`,
+  suggestion_decided: (p) => `suggestion #${p.item_id} ${String(p.decision).replace(/_/g, " ")}`,
   attachment_added: (p) => `file attached: ${p.name}`,
   run_escalated: (p) => `escalated: ${p.reason}`,
   run_resumed: () => "build resumed",
@@ -67,7 +70,7 @@ function Activity({ events }: { events: RunEvent[] }) {
             : <span className="br-activity__icon" aria-hidden><Icon name={e.actor_kind === "agent" ? "bots" : "settings"} size="sm" /></span>}
           <div>
             <strong className="evrBodyText2 evrDemiBold">{e.actor}</strong>
-            <p className="evrCaptionText">{(DESCRIBE[e.type] ?? (() => e.type.replace(/_/g, " ")))(e.payload ?? {})}</p>
+            <p className="evrCaptionText">{capitalize((DESCRIBE[e.type] ?? (() => e.type.replace(/_/g, " ")))(e.payload ?? {}))}</p>
             <small className="evrCaptionText br-muted" title={e.created_at}>{timeAgo(e.created_at)}</small>
           </div>
         </li>
@@ -191,7 +194,7 @@ export function BuildDetail() {
                     <IconButton id="build-back" iconName="arrowLeft" variant="secondaryNeutral" ariaLabel="Back to Build space" onClick={() => navigate("/")} />
                     <div>
                       <h1 className="evrHeading3">{run.title}</h1>
-                      <p className="evrCaptionText"><code>{run.id}</code> · owner {run.owner} · <code>{run.branch}</code></p>
+                      <p className="evrCaptionText"><code>{run.id}</code> · Owner {run.owner} · <code>{run.branch}</code></p>
                     </div>
                   </div>
                 }
@@ -274,8 +277,8 @@ export function BuildDetail() {
 
               {!chatOpen && (
                 <div className="br-chat-launcher">
-                  <Tooltip id="discussion-open-tooltip" title={unread ? `Open discussion, ${unread} new` : "Open discussion"} placement="leftCenter">
-                    <IconButton id="discussion-open" iconName="chatBubbles" variant="primary" size="large" ariaLabel={unread ? `Open discussion, ${unread} new` : "Open discussion"}
+                  <Tooltip id="discussion-open-tooltip" title={unread ? `Open discussion, ${unread} unread` : "Open discussion"} placement="leftCenter">
+                    <IconButton id="discussion-open" iconName="chatBubbles" variant="primary" size="large" ariaLabel={unread ? `Open discussion, ${unread} unread` : "Open discussion"}
                       onClick={() => setChatOpen(true)} />
                   </Tooltip>
                   {unread > 0 && <span className="br-chat-launcher__count evrCaptionText evrBold" aria-hidden="true">{unread > 99 ? "99+" : unread}</span>}

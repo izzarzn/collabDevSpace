@@ -1,6 +1,6 @@
 import { Icon, Tab, TabGroup, type TIconColor, type TIconName } from "@ceridianhcm/components";
-import type { ReactNode } from "react";
-import { Badge, type Tone } from "./components";
+import type { CSSProperties, ReactNode } from "react";
+import { Badge, plural, type Tone } from "./components";
 import type { RunView, StageView } from "./types";
 
 export type StepStatus = "pending" | "inProgress" | "waitingForApproval" | "completed" | "needsHelp";
@@ -25,7 +25,7 @@ export const STATUS_META: Record<StepStatus, { label: string; tone: Tone; icon: 
   pending: { label: "Pending", tone: "neutral", icon: "circle", fill: "--evr-content-primary-lowemp" },
   inProgress: { label: "In progress", tone: "info", icon: "inProgress", fill: "--evr-content-status-informative-default" },
   waitingForApproval: { label: "Waiting for approval", tone: "warning", icon: "approval", fill: "--evr-content-status-warning-default" },
-  completed: { label: "Completed", tone: "success", icon: "check", fill: "--evr-content-status-success-default" },
+  completed: { label: "Completed", tone: "success", icon: "check", fill: "--evr-interactive-primary-default" },
   needsHelp: { label: "Needs help", tone: "error", icon: "flag", fill: "--evr-content-status-error-default" },
 };
 
@@ -51,6 +51,17 @@ export function defaultStage(view: RunView, step: WorkflowStep): string {
   return stepStages(view, step).find((s) => s.state === "current")?.id ?? step.stages[0];
 }
 
+/** Percent of the step's circle to fill: done stages count fully, the live stage counts half. */
+function stepFill(view: RunView, step: WorkflowStep, status: StepStatus): number {
+  if (status === "completed") return 100;
+  if (status === "pending") return 0;
+  const stages = stepStages(view, step);
+  const done = stages.filter((s) => s.state === "done").length;
+  return Math.max(25, Math.round(((done + 0.5) / Math.max(stages.length, 1)) * 100));
+}
+
+const fillStyle = (fill: number) => ({ "--br-fill": fill } as CSSProperties);
+
 export type SideView = "activity" | "evidence";
 
 function SideRow({ icon, label, caption, selected, onClick }: { icon: TIconName; label: string; caption: string; selected: boolean; onClick: () => void }) {
@@ -73,14 +84,17 @@ export function WorkflowNav({ view, selectedStep, activeView, evidenceCount, onS
   onSelectStep: (step: WorkflowStep) => void;
   onSelectView: (view: SideView) => void;
 }) {
+  const statuses = STEPS.map((step) => stepStatus(view, step));
+  const liveStage = view.stages.find((s) => s.state === "current");
   return (
     <div className="br-wf">
       <nav aria-label="Workflow">
         <span className="evrCaptionText evrBold br-wf__title">Workflow</span>
         <ol className="br-wf__list">
           {STEPS.map((step, i) => {
-            const status = stepStatus(view, step);
+            const status = statuses[i];
             const meta = STATUS_META[status];
+            const live = status !== "completed" && status !== "pending" && liveStage && step.stages.includes(liveStage.id) ? liveStage.title : null;
             return (
               <li key={step.id} data-status={status}>
                 <button
@@ -90,14 +104,14 @@ export function WorkflowNav({ view, selectedStep, activeView, evidenceCount, onS
                   aria-label={`Step ${i + 1}: ${step.label}, ${meta.label}`}
                   onClick={() => onSelectStep(step)}
                 >
-                  <span className="br-wf__marker" data-status={status} aria-hidden="true">
+                  <span className="br-wf__marker" data-status={status} style={fillStyle(stepFill(view, step, status))} aria-hidden="true">
                     {status === "pending"
                       ? <span className="evrCaptionText evrBold br-muted">{i + 1}</span>
                       : <Icon name={meta.icon} size="sm" fill={meta.fill} />}
                   </span>
                   <span className="br-wf__text" aria-hidden="true">
                     <span className="evrBodyText1 evrBold">{step.label}</span>
-                    <span className="evrCaptionText br-muted">{meta.label}</span>
+                    <span className="evrCaptionText br-wf__status">{meta.label}{live ? ` · ${live}` : ""}</span>
                   </span>
                 </button>
               </li>
@@ -107,20 +121,29 @@ export function WorkflowNav({ view, selectedStep, activeView, evidenceCount, onS
       </nav>
       <nav aria-label="Activity">
         <span className="evrCaptionText evrBold br-wf__title">Activity</span>
-        <SideRow icon="information" label="Activity log" caption={`${view.events.length} updates`}
+        <SideRow icon="information" label="Activity log" caption={plural(view.events.length, "update")}
           selected={activeView === "activity"} onClick={() => onSelectView("activity")} />
-        <SideRow icon="file" label="Evidence" caption={`${evidenceCount} files`}
+        <SideRow icon="file" label="Evidence" caption={plural(evidenceCount, "file")}
           selected={activeView === "evidence"} onClick={() => onSelectView("evidence")} />
       </nav>
     </div>
   );
 }
 
+function subStatus(view: RunView, stage: StageView): StepStatus {
+  if (stage.state === "done" || view.run.status === "completed") return "completed";
+  if (stage.state === "todo") return "pending";
+  if (view.run.status === "waiting_approval") return "waitingForApproval";
+  if (view.run.status === "escalated") return "needsHelp";
+  return "inProgress";
+}
+
 export function StepHeader({ view, step }: { view: RunView; step: WorkflowStep }) {
   const index = STEPS.indexOf(step);
-  const meta = STATUS_META[stepStatus(view, step)];
+  const status = stepStatus(view, step);
+  const meta = STATUS_META[status];
   return (
-    <header className="br-step-head">
+    <header className="br-step-head" data-status={status}>
       <span className="evrCaptionText br-muted">Step {index + 1} of {STEPS.length}</span>
       <div className="br-step-head__title">
         <h2 className="evrHeading2">{step.label}</h2>
@@ -147,11 +170,15 @@ export function SubStageTabs({ view, step, active, onChange, children }: {
       onActiveIdChange={(id) => onChange(id.replace(/^substage-/, ""))}
       textMap={{ ariaLabel: `${step.label} items`, viewAllAriaLabel: "View all items", overflowButtonPrevAriaLabel: "Previous", overflowButtonNextAriaLabel: "Next" }}
     >
-      {stages.map((s) => (
-        <Tab key={s.id} id={`substage-${s.id}`} label={s.title}>
-          {s.id === active ? children(s) : null}
-        </Tab>
-      ))}
+      {stages.map((s) => {
+        const st = subStatus(view, s);
+        return (
+          // iconName is deprecated in Everest tabs but is the only way to show a status icon; app.css colours it via data-testid.
+          <Tab key={s.id} id={`substage-${s.id}`} label={s.title} iconName={st === "completed" ? "circle" : STATUS_META[st].icon} testId={`substage-${s.id}-${st}`}>
+            {s.id === active ? children(s) : null}
+          </Tab>
+        );
+      })}
     </TabGroup>
   );
 }

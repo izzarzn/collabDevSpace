@@ -29,6 +29,21 @@ const SUGGESTION_STATUS: Record<SuggestionStatus, { label: string; tone: Tone }>
   rejected: { label: "Rejected", tone: "error" },
 };
 
+/** "run_started" -> "Run started". */
+export function sentenceCase(value: string): string {
+  const text = value.replace(/_/g, " ").trim().toLowerCase();
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
+/** First letter upper case, the rest untouched (keeps names, ids and paths intact). */
+export function capitalize(value: string): string {
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
+export function plural(count: number, word: string, many = `${word}s`): string {
+  return `${count} ${count === 1 ? word : many}`;
+}
+
 export function Badge({ tone, label }: { tone: Tone; label: string }) {
   return <Tag id={useEvrId("tag")} label={label} status={TAG_STATUS[tone]} />;
 }
