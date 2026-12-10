@@ -9,7 +9,8 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 
 Requirement = Literal[
-    "repo_profile", "spec_kit", "scope_ready", "spec", "plan", "checks_passed", "review_passed", "pull_request"
+    "repo_profile", "spec_kit", "scope_ready", "spec", "plan", "checks_passed", "security_passed", "review_passed",
+    "pull_request",
 ]
 Permission = Literal[
     "view", "comment", "start_run", "request_change", "resume_run", "approve_gate", "approve_release"
@@ -18,10 +19,12 @@ CHECKLIST_ITEMS = ("who", "what", "where", "data", "rules", "done", "size")
 # Every tool the Build Room MCP server exposes. Stage allow-lists may only name these.
 HARNESS_TOOLS = (
     "start_run", "get_run", "list_runs", "scan_repo", "save_conventions", "assess_scope", "record_clarifications",
-    "submit_spec", "submit_plan", "advance_stage", "wait_for_approval", "run_quality_checks", "submit_review",
-    "record_pull_request", "log_progress", "escalate", "retrieve_feature_context", "save_feature_context",
+    "submit_spec", "submit_plan", "advance_stage", "wait_for_approval", "run_quality_checks", "submit_security_scan",
+    "submit_review", "record_pull_request", "log_progress", "escalate", "retrieve_feature_context",
+    "save_feature_context",
 )
 SPECKIT_COMMANDS = ("constitution", "specify", "clarify", "plan", "tasks", "analyze", "checklist", "implement")
+SCAN_TYPES = ("open_source", "code")
 
 
 class StageDef(BaseModel):
@@ -52,7 +55,22 @@ class CheckRules(BaseModel):
     max_retries: int = Field(3, ge=0)
     timeout_seconds: int = Field(900, ge=10)
     required: list[str] = Field(default_factory=lambda: ["build", "test"])
-    optional: list[str] = Field(default_factory=lambda: ["lint", "secrets"])
+    required_if_detected: list[str] = Field(default_factory=lambda: ["lint", "typecheck"])
+    optional: list[str] = Field(default_factory=lambda: ["secrets"])
+
+    @model_validator(mode="after")
+    def _unique(self) -> "CheckRules":
+        names = [*self.required, *self.required_if_detected, *self.optional]
+        if len(names) != len(set(names)):
+            raise ValueError("a check may appear only once across required, required_if_detected and optional")
+        return self
+
+
+class SecurityRules(BaseModel):
+    """KODEM scans reported with submit_security_scan."""
+    scans: list[Literal["open_source", "code"]] = Field(default_factory=lambda: list(SCAN_TYPES), min_length=1)
+    fail_on: list[Literal["critical", "high", "medium"]] = Field(default_factory=lambda: ["critical", "high"])
+    max_rounds: int = Field(3, ge=0)
 
 
 class SddRules(BaseModel):
@@ -90,6 +108,7 @@ class Pipeline(BaseModel):
     change_request_stage: str
     scope: ScopeRules = ScopeRules()
     checks: CheckRules = CheckRules()
+    security: SecurityRules = SecurityRules()
     sdd: SddRules | None = None
     policies: PolicyRules = PolicyRules()
     agents: dict[str, AgentPolicy] = Field(default_factory=dict)

@@ -7,7 +7,7 @@ import { api, artifactUrl, attachmentUrl, viewUrl } from "./api";
 import {
   Badge, ExternalLink, FileRow, formatDate, formatDuration, formatSize, InlineAlert, type Tone,
 } from "./components";
-import type { Me, RepoInput, RunEvent, RunView, StageView, VersionedEntry } from "./types";
+import type { Me, RepoInput, RunEvent, RunView, SeverityCounts, StageView, VersionedEntry } from "./types";
 
 export type Preview = (name: string, url: string) => void;
 
@@ -322,7 +322,7 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
   const entries = versionsOf(view.run.data.checks);
   const { selected, picked, setPicked } = useVersion(entries);
   const event = selected && view.events.filter((e) => e.type === "checks_completed" && e.payload.id === selected.id).pop();
-  const results: { name: string; status: string; exit_code: number | null; duration_s: number | null; command?: string; log_ref?: string }[] = event?.payload.results ?? [];
+  const results: { name: string; policy?: string; status: string; reason?: string; exit_code: number | null; duration_s: number | null; command?: string; log_ref?: string }[] = event?.payload.results ?? [];
   const tests = selected?.tests ?? {};
   const testsFailed = (tests.failed ?? 0) > 0 || !selected?.passed;
   return (
@@ -355,11 +355,12 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
           <Box title="Checks" wide>
             {results.length ? (
               <table className="br-mini-table">
-                <thead><tr><th>Check</th><th className="br-col-inset">Result</th><th>Command</th><th>Time</th><th className="br-col-inset">Log</th></tr></thead>
+                <thead><tr><th>Check</th><th>Policy</th><th className="br-col-inset">Result</th><th>Command</th><th>Time</th><th className="br-col-inset">Log</th></tr></thead>
                 <tbody>{results.map((r) => (
                   <tr key={r.name}>
                     <td>{r.name}</td>
-                    <td><Badge tone={r.status === "passed" ? "success" : r.status === "skipped" ? "neutral" : "error"} label={`${r.status}${r.exit_code != null && r.status !== "passed" ? ` (${r.exit_code})` : ""}`} /></td>
+                    <td>{r.policy ?? "—"}</td>
+                    <td><Badge tone={r.status === "passed" ? "success" : r.status === "skipped" ? "neutral" : "error"} label={`${r.status}${r.exit_code != null && r.status !== "passed" ? ` (${r.exit_code})` : ""}${r.reason ? ` · ${r.reason}` : ""}`} /></td>
                     <td>{r.command ? <code>{r.command}</code> : "—"}</td>
                     <td className="br-nowrap">{r.duration_s != null ? `${r.duration_s.toFixed(1)}s` : "—"}</td>
                     <td>{r.log_ref ? <Button id={`log-${r.name}`} size="small" variant="tertiary" startIcon="view" label="View" onClick={() => onPreview(r.log_ref!, artifactUrl(view.run.id, r.log_ref!))} /> : "—"}</td>
@@ -368,6 +369,11 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
               </table>
             ) : <Muted>{selected.summary}</Muted>}
           </Box>
+          {(selected.config_changes?.length ?? 0) > 0 && (
+            <Box title={`Quality config changed (${selected.config_changes!.length})`} wide>
+              <ul className="br-plain-list">{selected.config_changes!.map((p) => <li key={p}><Badge tone="warning" label="review" /> <code>{p}</code></li>)}</ul>
+            </Box>
+          )}
           {selected.artifact_refs?.length > 0 && (
             <Box title="Artifacts" wide>
               <ul className="br-file-list">{selected.artifact_refs.map((ref) => <FileRow key={ref} name={ref} url={artifactUrl(view.run.id, ref)} onPreview={onPreview} />)}</ul>
@@ -375,7 +381,71 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
           )}
         </>
       )}
+      <SecurityBox view={view} onPreview={onPreview} />
     </>
+  );
+}
+
+function severities(counts?: SeverityCounts) {
+  return `${counts?.critical ?? 0} critical · ${counts?.high ?? 0} high · ${counts?.medium ?? 0} medium`;
+}
+
+function seconds(value?: number | null) {
+  return value == null ? "—" : formatDuration(value * 1000);
+}
+
+function scanSeconds(durations?: Partial<Record<string, number>>) {
+  const values = Object.values(durations ?? {}).filter((v): v is number => typeof v === "number");
+  return values.length ? values.reduce((a, b) => a + b, 0) : null;
+}
+
+function SecurityBox({ view, onPreview }: { view: RunView; onPreview: Preview }) {
+  const baseline = view.run.data.security_baseline;
+  const rounds = versionsOf(view.run.data.security);
+  const scan = rounds.filter((s) => s.status === "active").pop();
+  if (!baseline && !rounds.length) return null;
+  return (
+    <Box title="Security scan (KODEM)" wide>
+      {baseline && <p className="evrBodyText2">Baseline (base commit <code>{baseline.sha.slice(0, 10)}</code>): {severities(baseline.counts)}{scanSeconds(baseline.scan_durations) != null && ` · scan ${seconds(scanSeconds(baseline.scan_durations))}`}</p>}
+      {scan ? <>
+        <p className="evrBodyText2"><Badge tone={scan.passed ? "success" : "error"} label={scan.passed ? "Passed" : "Failed"} /> Commit <code>{scan.sha.slice(0, 10)}</code>: {severities(scan.counts)} — new: {severities(scan.new_counts)}</p>
+        {scan.blocking.length > 0 && (
+          <table className="br-mini-table">
+            <thead><tr><th>Severity</th><th>Scan</th><th>Id</th><th>Where</th><th>Fix</th></tr></thead>
+            <tbody>{scan.blocking.map((f, i) => (
+              <tr key={i}>
+                <td><Badge tone="error" label={f.severity} /></td>
+                <td>{f.scan === "open_source" ? "Dependency" : "SAST"}</td>
+                <td>{f.id}</td>
+                <td><code>{f.package ? `${f.package}@${f.version ?? ""}` : `${f.file ?? ""}${f.line != null ? `:${f.line}` : ""}`}</code></td>
+                <td>{f.fixed_version || f.fix || "—"}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        )}
+        {scan.artifact_refs.length > 0 && <ul className="br-file-list">{scan.artifact_refs.map((ref) => <FileRow key={ref} name={ref} url={artifactUrl(view.run.id, ref)} onPreview={onPreview} />)}</ul>}
+      </> : <Muted>Waiting for the scan of the checked commit.</Muted>}
+      {rounds.length > 0 && (
+        <table className="br-mini-table">
+          <thead><tr><th>Round</th><th>Commit</th><th className="br-col-inset">Result</th><th>Fix</th><th>Checks</th><th>Rescan</th><th>KODEM</th><th>Total</th></tr></thead>
+          <tbody>{rounds.map((r, i) => {
+            const t = r.timing;
+            return (
+              <tr key={r.id}>
+                <td>{i + 1}{t ? ` (${t.round})` : ""}</td>
+                <td><code>{r.sha.slice(0, 10)}</code></td>
+                <td><Badge tone={r.passed ? "success" : "error"} label={r.passed ? "passed" : "failed"} /></td>
+                <td className="br-nowrap">{seconds(t?.fix_s)}</td>
+                <td className="br-nowrap">{seconds(t?.checks_s)}{t?.check_attempts ? ` (${t.check_attempts}×)` : ""}</td>
+                <td className="br-nowrap">{seconds(t?.rescan_s ?? t?.scan_s)}</td>
+                <td className="br-nowrap">{seconds(scanSeconds(r.scan_durations))}</td>
+                <td className="br-nowrap">{seconds(t?.total_s ?? t?.scan_s)}</td>
+              </tr>
+            );
+          })}</tbody>
+        </table>
+      )}
+    </Box>
   );
 }
 
@@ -391,6 +461,21 @@ function ReviewPanel({ view }: { view: RunView }) {
           <Box title="Review checklist"><CheckList items={selected.checklist} /></Box>
           <Box title={`Findings (${selected.findings.length})`} wide>
             {selected.findings.length ? <ul className="br-findings">{selected.findings.map((f, i) => <li key={i}><Icon name="information" size="sm" fill="--evr-content-status-informative-default" />{f}</li>)}</ul> : <Muted>No findings.</Muted>}
+          </Box>
+          <Box title="UI evidence" wide>
+            {selected.ui_evidence?.length ? (
+              <table className="br-mini-table">
+                <thead><tr><th>AC</th><th>Method</th><th className="br-col-inset">Result</th><th>Note</th></tr></thead>
+                <tbody>{selected.ui_evidence.map((e, i) => (
+                  <tr key={i}>
+                    <td>{e.ac_id}</td>
+                    <td>{e.method === "observed" ? "Observed (browser)" : "Read from code"}</td>
+                    <td><Badge tone={e.result === "pass" ? "success" : "error"} label={e.result} /></td>
+                    <td>{e.note || "—"}</td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            ) : <Muted>No UI checks recorded.</Muted>}
           </Box>
         </div>
       )}

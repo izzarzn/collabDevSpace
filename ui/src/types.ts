@@ -114,6 +114,50 @@ export interface ChecksEntry extends VersionedEntry {
   summary: string;
   failed_attempts: number;
   tests: { source?: string | null; passed?: number | null; failed?: number | null; skipped?: number | null; total?: number | null };
+  config_changes?: string[];
+  artifact_refs: string[];
+}
+
+export interface UiEvidence {
+  ac_id: string;
+  method: "observed" | "code_read";
+  result: "pass" | "fail";
+  note?: string;
+}
+
+export interface SecurityFinding {
+  scan: "open_source" | "code";
+  severity: "critical" | "high" | "medium";
+  id: string;
+  package?: string;
+  version?: string;
+  fixed_version?: string;
+  file?: string;
+  line?: number | null;
+  fix?: string;
+}
+
+export type SeverityCounts = Partial<Record<"critical" | "high" | "medium", number>>;
+
+export interface SecurityTiming {
+  round: "first" | "fix";
+  scan_s?: number;
+  fix_s?: number;
+  checks_s?: number;
+  check_attempts?: number;
+  rescan_s?: number;
+  total_s?: number;
+}
+
+export interface SecurityEntry extends VersionedEntry {
+  sha: string;
+  passed: boolean;
+  counts: SeverityCounts;
+  new_counts: SeverityCounts;
+  blocking: SecurityFinding[];
+  failed_rounds: number;
+  scan_durations?: Partial<Record<"open_source" | "code", number>>;
+  timing?: SecurityTiming;
   artifact_refs: string[];
 }
 
@@ -121,6 +165,7 @@ export interface ReviewEntry extends VersionedEntry {
   passed: boolean;
   checklist: Record<string, boolean>;
   findings: string[];
+  ui_evidence?: UiEvidence[];
 }
 
 export interface RepoProfile {
@@ -150,6 +195,8 @@ export interface Run extends RunBase {
     spec?: SpecEntry[];
     plan?: PlanEntry[];
     checks?: ChecksEntry[];
+    security?: SecurityEntry[];
+    security_baseline?: { sha: string; counts: SeverityCounts; scan_durations?: Partial<Record<"open_source" | "code", number>>; artifact_ref?: string | null };
     review?: ReviewEntry[];
     feedback?: { gate?: string; back_to: string; by: string; comment: string | null; at?: string; addressed?: boolean }[];
     change_requests?: { id: number; text: string; by: string; status: string; at: string }[];

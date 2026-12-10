@@ -4,6 +4,7 @@
 - Commands come from repo detection, not from agents.
 - Secrets are removed from the environment and masked in the output.
 - With a Capture, the patch, full check logs and parsed test results are saved as run artifacts.
+- Every step (planned checks, install, each check) is reported through `on_event` and the server log.
 """
 
 from __future__ import annotations
@@ -13,10 +14,10 @@ import io
 import logging
 import os
 import re
-import re
 import shutil
 import subprocess
 import time
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -42,6 +43,17 @@ TAIL_LINES = 15
 LOG_MAX_CHARS = 1_000_000
 LOG_MAX_LINE_CHARS = 8_000
 MAX_CASES = 50
+SECRETS_COMMAND = ["gitleaks", "detect", "--no-git", "--source", ".", "--redact", "--no-banner", "--exit-code", "1"]
+REQUIRED, IF_DETECTED, OPTIONAL = "required", "if_detected", "optional"
+STEP_KEYS = ("name", "policy", "status", "reason", "exit_code", "duration_s", "command", "log_ref")
+# Files that control lint, typecheck, test or CI behaviour: changing them can weaken the checks.
+QUALITY_CONFIG = re.compile(
+    r"(^|/)(setup\.cfg|\.editorconfig|\.eslintrc(\.\w+)?|eslint\.config\.[cm]?[jt]s"
+    r"|\.prettierrc(\.\w+)?|prettier\.config\.[cm]?js|tsconfig(\.[\w-]+)?\.json|(jest|vitest|playwright)\.config\.[cm]?[jt]s"
+    r"|\.?ruff\.toml|\.?mypy\.ini|pyrightconfig\.json|pytest\.ini|tox\.ini|sonar-project\.properties)$"
+    r"|(^|/)\.github/workflows/"
+)
+EventSink = Callable[[str, dict[str, Any]], None]
 
 
 @dataclass(frozen=True)
@@ -79,11 +91,12 @@ def run_command(name: str, argv: list[str], cwd: Path, timeout: int, secrets: li
     result: dict[str, Any] = {"name": name, "command": " ".join(argv), "exit_code": None, "duration_s": 0.0}
     if exe not in ALLOWED_EXECUTABLES:
         message = f"'{argv[0]}' is not on the allowed executables list."
-        return {**result, "status": "error", "output": message, "log": message}
+        return {**result, "status": "error", "reason": "not_allowed", "output": message, "log": message}
     resolved = shutil.which(argv[0])
     if not resolved:
         message = f"'{argv[0]}' is not installed on the Build Room server."
-        return {**result, "status": "error", "output": message, "log": message}
+        return {**result, "status": "error", "reason": "not_installed", "output": message, "log": message}
+    reason = None
     started = time.monotonic()
     try:
         proc = subprocess.run(
@@ -96,10 +109,11 @@ def run_command(name: str, argv: list[str], cwd: Path, timeout: int, secrets: li
         exit_code = proc.returncode
     except subprocess.TimeoutExpired as e:
         stdout, stderr = _text(e.stdout), _text(e.stderr) + f"\nTimed out after {timeout}s."
-        output, status, exit_code = f"Timed out after {timeout}s.", "failed", None
+        output, status, exit_code, reason = f"Timed out after {timeout}s.", "failed", None, "timeout"
     return {
         **result,
         "status": status,
+        **({"reason": reason} if reason else {}),
         "exit_code": exit_code,
         "duration_s": round(time.monotonic() - started, 1),
         "output": mask_secrets(output[-OUTPUT_TAIL_CHARS:], secrets),
@@ -116,19 +130,69 @@ def _install_if_needed(workdir: Path, profile: dict[str, Any], rules: CheckRules
     marker = workdir.parent / f".{workdir.name}.install-hash"
     digest = hashlib.sha256((workdir / lockfile).read_bytes()).hexdigest() if lockfile and (workdir / lockfile).exists() else None
     if digest and marker.exists() and marker.read_text() == digest:
-        return None
+        return {"name": "install", "command": " ".join(install), "exit_code": None, "duration_s": 0.0,
+                "status": "skipped", "reason": "lockfile_unchanged",
+                "output": f"{lockfile} is unchanged since the last install."}
     result = run_command("install", install, workdir, rules.timeout_seconds, secrets)
     if result["status"] == "passed" and digest:
         marker.write_text(digest)
     return result
 
 
+def plan_checks(profile: dict[str, Any], rules: CheckRules) -> list[dict[str, Any]]:
+    """The checks of one attempt, in run order, with their policy and detected command (None = not detected)."""
+    commands: dict[str, list[str]] = {**profile.get("commands", {}), "secrets": SECRETS_COMMAND}
+    return [{"name": name, "policy": policy, "argv": commands.get(name)}
+            for policy, names in ((REQUIRED, rules.required), (IF_DETECTED, rules.required_if_detected),
+                                  (OPTIONAL, rules.optional))
+            for name in names]
+
+
+def _not_run(name: str, policy: str, scanned_commands: Collection[str] | None) -> dict[str, Any]:
+    if policy == IF_DETECTED and scanned_commands is not None and name in scanned_commands:
+        status, reason = "failed", "removed_since_scan"
+        output = (f"The repo scan found a {name} command, but this commit has none. "
+                  f"Restore it: {name} is mandatory once detected.")
+    elif policy == REQUIRED:
+        status, reason, output = "failed", "not_detected", "No command detected for this check. This check is required."
+    else:
+        status, reason, output = "skipped", "not_detected", "No command detected for this check."
+    return {"name": name, "policy": policy, "command": None, "exit_code": None, "duration_s": 0.0,
+            "status": status, "reason": reason, "output": output}
+
+
+def quality_config_changes(changed_files: list[dict[str, str]]) -> list[str]:
+    return [f["path"] for f in changed_files
+            if QUALITY_CONFIG.search(f["path"]) or QUALITY_CONFIG.search(f.get("from", ""))][:50]
+
+
 def run_checks(workdir: Path, profile: dict[str, Any], rules: CheckRules, secrets: list[str],
-               capture: Capture | None = None) -> dict[str, Any]:
+               capture: Capture | None = None, scanned_commands: Collection[str] | None = None,
+               on_event: EventSink | None = None) -> dict[str, Any]:
+    """Run install and the planned checks. `scanned_commands` are the check names the repo scan detected;
+    `on_event(type, payload)` receives `checks_started` and one `check_step` per finished step."""
     results: list[dict[str, Any]] = []
     changed_files: list[dict[str, str]] = []
     artifact_refs: list[str] = []
     logs: dict[str, str] = {}
+    label = f"{capture.run_id} attempt {capture.attempt}" if capture else "local workspace"
+    planned = plan_checks(profile, rules)
+
+    def emit(kind: str, payload: dict[str, Any]) -> None:
+        if on_event:
+            try:
+                on_event(kind, payload)
+            except Exception:  # reporting must never change the check outcome
+                log.exception("Could not record %s for %s", kind, label)
+
+    log.info("Checks started for %s: %s", label, ", ".join(
+        f"{p['name']}[{p['policy']}{'' if p['argv'] else ', not detected'}]" for p in planned))
+    emit("checks_started", {
+        "attempt": capture.attempt if capture else None, "sha": capture.sha if capture else None,
+        "install": " ".join(profile["install"]) if profile.get("install") else None,
+        "checks": [{"name": p["name"], "policy": p["policy"], "command": " ".join(p["argv"]) if p["argv"] else None}
+                   for p in planned],
+    })
 
     if capture:
         try:
@@ -138,51 +202,53 @@ def run_checks(workdir: Path, profile: dict[str, Any], rules: CheckRules, secret
         except HarnessError as e:
             log.warning("Could not capture the patch for %s: %s", capture.run_id, e)
 
-    def record(result: dict[str, Any]) -> None:
-        text = result.pop("log", "")
-        logs[result["name"]] = text
-        if capture:
-            ref = capture.run_store.write_artifact(
-                capture.run_id, f"attempt-{capture.attempt}-{result['name']}.log", text or "(no output)\n")
-            result["log_ref"] = ref
-            artifact_refs.append(ref)
+    def finish(result: dict[str, Any]) -> None:
+        if "log" in result:
+            text = result.pop("log")
+            logs[result["name"]] = text
+            if capture:
+                ref = capture.run_store.write_artifact(
+                    capture.run_id, f"attempt-{capture.attempt}-{result['name']}.log", text or "(no output)\n")
+                result["log_ref"] = ref
+                artifact_refs.append(ref)
         results.append(result)
+        log.info("Check %s for %s: %s%s (policy %s, exit %s, %.1fs)", result["name"], label, result["status"],
+                 f" [{result['reason']}]" if result.get("reason") else "", result.get("policy"),
+                 result.get("exit_code"), result.get("duration_s") or 0.0)
+        emit("check_step", {k: result[k] for k in STEP_KEYS if result.get(k) is not None})
 
     install = _install_if_needed(workdir, profile, rules, secrets)
     if install:
-        record(install)
+        finish({**install, "policy": REQUIRED})
 
-    if install and install["status"] != "passed":
-        summary = "Dependency install failed."
+    if install and install["status"] in ("failed", "error"):
+        passed, summary = False, "Dependency install failed."
     else:
-        commands: dict[str, list[str]] = dict(profile.get("commands", {}))
-        commands["secrets"] = ["gitleaks", "detect", "--no-git", "--source", ".", "--redact", "--no-banner", "--exit-code", "1"]
-
-        for name in [*rules.required, *rules.optional]:
-            argv = commands.get(name)
-            optional = name in rules.optional
+        for step in planned:
+            name, policy, argv = step["name"], step["policy"], step["argv"]
             if not argv:
-                results.append({
-                    "name": name, "command": None, "exit_code": None, "duration_s": 0.0,
-                    "status": "skipped" if optional else "failed",
-                    "output": "No command detected for this check." + ("" if optional else " This check is required."),
-                })
+                finish(_not_run(name, policy, scanned_commands))
                 continue
-            result = run_command(name, argv, workdir, rules.timeout_seconds, secrets)
-            if optional and result["status"] == "error":
+            result = {**run_command(name, argv, workdir, rules.timeout_seconds, secrets), "policy": policy}
+            if policy == OPTIONAL and result["status"] == "error":
                 result["status"] = "skipped"
-            record(result)
+            finish(result)
         failed = [r["name"] for r in results if r["status"] in ("failed", "error")]
-        summary = "All checks passed." if not failed else f"Failed: {', '.join(failed)}."
+        not_run = [r["name"] for r in results if r["status"] == "skipped" and r["name"] != "install"]
+        passed = not failed
+        summary = ("All checks passed." if passed else f"Failed: {', '.join(failed)}.") \
+            + (f" Not run: {', '.join(not_run)}." if not_run else "")
+    log.info("Checks finished for %s: %s", label, summary)
 
     test_result = next((r for r in results if r["name"] == "test"), None)
     return {
-        "passed": summary == "All checks passed.",
+        "passed": passed,
         "results": results,
         "summary": summary,
         "attempt": capture.attempt if capture else None,
         "tests": _test_summary(test_result, logs.get("test", ""), changed_files),
         "changed_files": changed_files,
+        "config_changes": quality_config_changes(changed_files),
         "artifact_refs": artifact_refs,
     }
 
@@ -262,11 +328,12 @@ def _test_summary(result: dict[str, Any] | None, log_text: str, changed_files: l
 
 def compact_event(outcome: dict[str, Any]) -> dict[str, Any]:
     """The small, log-free part of a checks_completed event."""
-    keys = ("name", "status", "exit_code", "duration_s", "command", "log_ref")
+    keys = ("name", "policy", "status", "reason", "exit_code", "duration_s", "command", "log_ref")
     return {
         "results": [{k: r.get(k) for k in keys} for r in outcome.get("results", [])],
         "tests": outcome.get("tests"),
         "changed_files": outcome.get("changed_files", [])[:200],
+        "config_changes": outcome.get("config_changes", []),
         "artifact_refs": outcome.get("artifact_refs", []),
     }
 
@@ -290,6 +357,8 @@ def compact_results(results: list[dict[str, Any]], max_chars: int) -> list[dict[
     compact = []
     for r in results:
         item = {"name": r.get("name"), "status": r.get("status")}
+        if r.get("reason"):
+            item["reason"] = r["reason"]
         if r.get("status") in ("failed", "error"):
             item["command"] = r.get("command")
             item["exit_code"] = r.get("exit_code")

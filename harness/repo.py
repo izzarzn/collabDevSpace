@@ -146,6 +146,30 @@ LOCKFILES = {
 }
 
 
+def _read_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8") if path.is_file() else ""
+    except OSError:
+        return ""
+
+
+def _python_quality(path: Path, commands: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Lint and typecheck commands for a Python repo, only when the repo configures the tool."""
+    runner = ["uv", "run"] if (path / "uv.lock").exists() else ["python", "-m"]
+    pyproject = _read_text(path / "pyproject.toml")
+    setup_cfg = _read_text(path / "setup.cfg")
+    found: dict[str, list[str]] = {}
+    if "lint" not in commands and ((path / "ruff.toml").exists() or (path / ".ruff.toml").exists()
+                                   or "[tool.ruff" in pyproject):
+        found["lint"] = [*runner, "ruff", "check", "."]
+    if (path / "mypy.ini").exists() or (path / ".mypy.ini").exists() or "[tool.mypy" in pyproject \
+            or "[mypy" in setup_cfg:
+        found["typecheck"] = [*runner, "mypy", "."]
+    elif (path / "pyrightconfig.json").exists() or "[tool.pyright" in pyproject:
+        found["typecheck"] = [*runner, "pyright"]
+    return found
+
+
 def detect_profile(path: Path) -> dict[str, Any]:
     """Work out the stack and the build/test/lint commands from the repo's own files.
 
@@ -161,9 +185,11 @@ def detect_profile(path: Path) -> dict[str, Any]:
     if pkg_json.exists():
         stack.append("node")
         try:
-            scripts = json.loads(pkg_json.read_text(encoding="utf-8")).get("scripts", {})
+            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, OSError):
-            scripts = {}
+            pkg = {}
+        scripts = pkg.get("scripts") or {}
+        deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
         pm = next((m for f, m in LOCKFILES.items() if (path / f).exists()), "npm")
         lockfile = next((f for f in LOCKFILES if (path / f).exists()), None)
         install = {
@@ -176,6 +202,11 @@ def detect_profile(path: Path) -> dict[str, Any]:
                 commands[name] = [pm, "run", name]
         if "test" in scripts:
             commands["test"] = [pm, "test"]
+        typecheck = next((s for s in ("typecheck", "type-check") if s in scripts), None)
+        if typecheck:
+            commands["typecheck"] = [pm, "run", typecheck]
+        elif (path / "tsconfig.json").exists() and "typescript" in deps:
+            commands["typecheck"] = ["npx", "--no", "tsc", "--noEmit"]
 
     dotnet = list(path.glob("*.sln")) or list(path.glob("*.slnx")) or list(path.glob("**/*.csproj"))[:1]
     if dotnet and not commands:
@@ -200,6 +231,7 @@ def detect_profile(path: Path) -> dict[str, Any]:
                 install = ["python", "-m", "pip", "install", "-e", "."]
                 commands = {"test": ["python", "-m", "pytest", "-q"]}
             commands["build"] = ["python", "-m", "compileall", "-q", "."]
+            commands.update(_python_quality(path, commands))
 
     if (path / "go.mod").exists() and not commands:
         stack.append("go")

@@ -16,12 +16,12 @@ from fastapi.testclient import TestClient
 
 from harness.api import create_app
 from harness.broadcast import EVENTS_TOPIC, Broadcaster, manifest_topic
-from harness.checks import digest_output, run_checks, run_command
+from harness.checks import digest_output, quality_config_changes, run_checks, run_command
 from harness.http_client import retry_after_seconds
 from harness.llm import LLMClient, track_usage
 from harness.metrics import METRICS, Metrics
 from harness.notify import Notifier
-from harness.pipeline import CheckRules
+from harness.pipeline import CheckRules, SecurityRules
 from harness.policy import mask_secrets
 from harness.repo import detect_profile, sync_workspace
 from harness.store import Store
@@ -288,6 +288,99 @@ def test_detect_profile_node(tmp_path: Path):
     assert profile["commands"]["test"] == ["npm", "test"]
     assert profile["top_level_dirs"] == ["src"]
     assert profile["spec_kit"]["initialized"] is False
+    assert "typecheck" not in profile["commands"]
+
+
+def test_detect_profile_typecheck(tmp_path: Path):
+    script = tmp_path / "script"
+    script.mkdir()
+    (script / "package.json").write_text(json.dumps({"scripts": {"type-check": "tsc -p .", "test": "jest"}}))
+    assert detect_profile(script)["commands"]["typecheck"] == ["npm", "run", "type-check"]
+
+    tsc = tmp_path / "tsc"
+    tsc.mkdir()
+    (tsc / "package.json").write_text(json.dumps({"devDependencies": {"typescript": "^5.0.0"}}))
+    (tsc / "tsconfig.json").write_text("{}")
+    assert detect_profile(tsc)["commands"]["typecheck"] == ["npx", "--no", "tsc", "--noEmit"]
+
+    uv = tmp_path / "uv"
+    uv.mkdir()
+    (uv / "pyproject.toml").write_text("[project]\nname='x'\n\n[tool.mypy]\nstrict = true\n")
+    (uv / "uv.lock").write_text("")
+    commands = detect_profile(uv)["commands"]
+    assert commands["typecheck"] == ["uv", "run", "mypy", "."]
+    assert commands["lint"] == ["uv", "run", "ruff", "check", "."]
+
+    pip = tmp_path / "pip"
+    pip.mkdir()
+    (pip / "requirements.txt").write_text("pytest\n")
+    (pip / "ruff.toml").write_text("")
+    (pip / "pyrightconfig.json").write_text("{}")
+    commands = detect_profile(pip)["commands"]
+    assert commands["lint"] == ["python", "-m", "ruff", "check", "."]
+    assert commands["typecheck"] == ["python", "-m", "pyright"]
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "requirements.txt").write_text("pytest\n")
+    assert {"lint", "typecheck"}.isdisjoint(detect_profile(plain)["commands"])
+
+
+def test_check_policies_reasons_and_step_events(tmp_path: Path):
+    (tmp_path / "ok.py").write_text("print('ok')\n")
+    (tmp_path / "fail.py").write_text("raise SystemExit(2)\n")
+    py = sys.executable
+    events: list[tuple[str, dict]] = []
+    profile = {"install": None, "commands": {"build": [py, "ok.py"], "test": [py, "ok.py"], "lint": [py, "fail.py"]}}
+    outcome = run_checks(tmp_path, profile, CheckRules(optional=[]), [],
+                         on_event=lambda kind, payload: events.append((kind, payload)))
+
+    by_name = {r["name"]: r for r in outcome["results"]}
+    assert [r["name"] for r in outcome["results"]] == ["build", "test", "lint", "typecheck"]
+    assert (by_name["lint"]["policy"], by_name["lint"]["status"], by_name["lint"]["exit_code"]) == ("if_detected", "failed", 2)
+    assert (by_name["typecheck"]["status"], by_name["typecheck"]["reason"]) == ("skipped", "not_detected")
+    assert not outcome["passed"] and outcome["summary"] == "Failed: lint. Not run: typecheck."
+
+    assert [kind for kind, _ in events] == ["checks_started"] + ["check_step"] * 4
+    planned = events[0][1]["checks"]
+    assert {p["name"]: p["policy"] for p in planned} == {"build": "required", "test": "required",
+                                                         "lint": "if_detected", "typecheck": "if_detected"}
+    assert next(p for p in planned if p["name"] == "typecheck")["command"] is None
+    assert events[3][1] == {k: v for k, v in by_name["lint"].items() if k != "output"}
+    assert "output" not in events[3][1]
+
+    # A detected check whose tool cannot run fails instead of being skipped.
+    blocked = {**profile, "commands": {**profile["commands"], "lint": ["powershell", "-c", "x"]}}
+    lint = next(r for r in run_checks(tmp_path, blocked, CheckRules(optional=[]), [])["results"] if r["name"] == "lint")
+    assert (lint["status"], lint["reason"]) == ("error", "not_allowed")
+
+    # Removing a command the repo scan found fails the check.
+    removed = {**profile, "commands": {"build": [py, "ok.py"], "test": [py, "ok.py"]}}
+    outcome = run_checks(tmp_path, removed, CheckRules(optional=[]), [], scanned_commands=["build", "test", "lint"])
+    lint = next(r for r in outcome["results"] if r["name"] == "lint")
+    assert (lint["status"], lint["reason"]) == ("failed", "removed_since_scan") and not outcome["passed"]
+
+    # A reporting failure never changes the outcome.
+    def broken(kind: str, payload: dict) -> None:
+        raise RuntimeError("store down")
+    assert run_checks(tmp_path, removed, CheckRules(optional=[], required_if_detected=[]), [], on_event=broken)["passed"]
+
+
+def test_check_rules_reject_duplicate_names():
+    with pytest.raises(ValueError, match="only once"):
+        CheckRules(required=["build", "lint"])
+    with pytest.raises(ValueError):
+        SecurityRules(fail_on=["low"])
+    assert SecurityRules().fail_on == ["critical", "high"]
+
+
+def test_quality_config_changes():
+    changed = [{"status": "M", "path": "src/app.ts"}, {"status": "M", "path": "web/tsconfig.app.json"},
+               {"status": "A", "path": "eslint.config.mjs"}, {"status": "M", "path": ".github/workflows/ci.yml"},
+               {"status": "R", "path": "cfg/old.txt", "from": "jest.config.js"}, {"status": "M", "path": "package.json"},
+               {"status": "M", "path": "docs/tsconfig-guide.md"}]
+    assert quality_config_changes(changed) == ["web/tsconfig.app.json", "eslint.config.mjs", ".github/workflows/ci.yml",
+                                               "cfg/old.txt"]
 
 
 def test_command_allowlist_and_masking(tmp_path: Path):
@@ -348,7 +441,8 @@ def test_checks_run_on_pushed_commit(tmp_path: Path):
     profile = {"install": None, "commands": {"build": [py, "ok.py"], "test": [py, "fail.py"]}}
     outcome = run_checks(dest, profile, CheckRules(optional=[]), [])
     assert not outcome["passed"]
-    assert {r["name"]: r["status"] for r in outcome["results"]} == {"build": "passed", "test": "failed"}
+    assert {r["name"]: r["status"] for r in outcome["results"]} == {
+        "build": "passed", "test": "failed", "lint": "skipped", "typecheck": "skipped"}
 
     # A commit that is not on the run's branch is refused.
     _git(origin, "checkout", "-qb", "other", "main")
