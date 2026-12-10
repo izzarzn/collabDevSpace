@@ -22,7 +22,7 @@ from .config import Settings
 from .graph_context import (GraphClient, GraphError, GraphStale, SourceCheck, StdioGraphClient, graph_db, idea_key,
                             retrieve, root_cause)
 from .policy import HarnessError, Member, mask_secrets
-from .repo import detect_profile, sync_workspace, validate_repo_url
+from .repo import SAFE_SHA, detect_profile, sync_workspace, validate_repo_url
 from .run_store import RunStore
 from .scope import AcceptanceCriterion, Analysis, Question, Task
 from .workflow import Engine, versions
@@ -46,6 +46,37 @@ class ReviewChecklist(BaseModel):
     conventions_followed: bool = Field(description="Code follows the repo's conventions and structure")
     security_ok: bool = Field(description="No OWASP Top 10 issues: input validation, injection, authz, XSS, etc.")
     no_secrets: bool = Field(description="No credentials, tokens or real personal data in the change")
+
+
+class UiEvidence(BaseModel):
+    ac_id: str = Field(max_length=20, description="Acceptance criterion id from the spec, e.g. AC-1")
+    method: Literal["observed", "code_read"] = Field(
+        description="observed: walked through in a real browser (Playwright); code_read: judged from code and tests")
+    result: Literal["pass", "fail"]
+    note: str = Field("", max_length=300, description="What was checked or seen, one line")
+
+
+class ScanResult(BaseModel):
+    type: Literal["open_source", "code"] = Field(description="open_source: dependency scan; code: SAST scan")
+    status: Literal["completed", "failed"] = Field(description="failed: auth error, download prompt or scanner error")
+    error: str = Field("", max_length=500, description="Scanner error when failed (never keys or tokens)")
+    duration_s: float | None = Field(None, ge=0, le=86_400, description="Seconds the KODEM command ran (stopwatch)")
+
+
+class Finding(BaseModel):
+    scan: Literal["open_source", "code"]
+    severity: Literal["critical", "high", "medium"]
+    id: str = Field(min_length=1, max_length=120, description="CVE id for dependencies, rule id for SAST")
+    package: str = Field("", max_length=200, description="Dependency findings: package name")
+    version: str = Field("", max_length=60, description="Dependency findings: installed version")
+    fixed_version: str = Field("", max_length=60, description="Dependency findings: recommended fixed version")
+    file: str = Field("", max_length=300, description="SAST findings: repo-relative file")
+    line: int | None = Field(None, ge=0, description="SAST findings: line")
+    fix: str = Field("", max_length=300, description="Suggested fix, one line")
+
+
+MAX_FINDINGS = 500
+MAX_SCAN_REPORT_CHARS = 200_000
 
 
 class ContextFile(BaseModel):
@@ -357,19 +388,53 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
                     run_store, run_id, len(versions(run["data"], "checks")) + 1,
                     profile.get("base_sha") or f"origin/{run['base_branch']}", sha,
                 ) if run_store else None
+                scanned = list((run["data"]["repo_profile"].get("commands") or {}))
+
+                def on_event(kind: str, payload: dict[str, Any]) -> None:
+                    engine.record_check_event(member, run_id, kind, payload)
+
                 outcome = await anyio.to_thread.run_sync(
-                    run_checks, dest, profile, engine.pipeline.checks, settings.secret_values(), capture
+                    functools.partial(run_checks, dest, profile, engine.pipeline.checks, settings.secret_values(),
+                                      capture, scanned_commands=scanned, on_event=on_event)
                 )
                 return tracked(run_id, engine.record_checks(member, run_id, sha, outcome))
 
     @mcp.tool()
+    def submit_security_scan(run_id: str, target: Literal["baseline", "change"], commit_sha: str,
+                             scans: list[ScanResult], ctx: Context, findings: list[Finding] | None = None,
+                             report: str = "") -> dict[str, Any]:
+        """Record the KODEM scans of one commit. target='baseline': the run's base commit (once per run);
+        target='change': the commit whose quality checks passed. Report every scan and every finding
+        (critical, high, medium). report: the scanner's summary output (no keys or tokens).
+        New findings at the blocking severities fail; a scan that could not run escalates the run."""
+        member = _member(ctx)
+        run = owned_run(member, run_id)
+        with policy(member, run_id, "submit_security_scan"):
+            sha = commit_sha.strip().lower()
+            if not SAFE_SHA.match(sha):
+                raise HarnessError(f"Invalid commit sha '{commit_sha}'.")
+            findings = findings or []
+            if len(findings) > MAX_FINDINGS:
+                raise HarnessError(f"Too many findings ({len(findings)}). Report at most {MAX_FINDINGS}.")
+            artifact_ref = None
+            if run_store and report.strip():
+                name = ("security-baseline.txt" if target == "baseline"
+                        else f"security-{len(versions(run['data'], 'security')) + 1}.txt")
+                artifact_ref = run_store.write_artifact(run_id, name, report[:MAX_SCAN_REPORT_CHARS])
+            return tracked(run_id, engine.submit_security_scan(
+                member, run_id, target, sha, [s.model_dump() for s in scans], [f.model_dump() for f in findings],
+                artifact_ref))
+
+    @mcp.tool()
     def submit_review(run_id: str, checklist: ReviewChecklist, ctx: Context,
-                      findings: list[str] | None = None) -> dict[str, Any]:
-        """Record the review result. Any false item sends the build back to the build stage with the findings."""
+                      findings: list[str] | None = None, ui_evidence: list[UiEvidence] | None = None) -> dict[str, Any]:
+        """Record the review result. Any false item, or any failed ui_evidence entry, sends the build back to the
+        build stage with the findings. ui_evidence: one entry per UI acceptance criterion you checked."""
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "submit_review"):
-            return tracked(run_id, engine.submit_review(member, run_id, checklist.model_dump(), findings or []))
+            return tracked(run_id, engine.submit_review(member, run_id, checklist.model_dump(), findings or [],
+                                                        [e.model_dump() for e in ui_evidence or []]))
 
     @mcp.tool()
     def record_pull_request(run_id: str, url: str, number: int, ctx: Context) -> dict[str, Any]:

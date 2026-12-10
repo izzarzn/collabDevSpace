@@ -102,6 +102,7 @@ reports:
 | `submit_spec` | `spec` | After `/speckit.specify` (+ `/speckit.clarify`) |
 | `submit_plan` | `plan` | After `/speckit.plan` → `/speckit.tasks` → `/speckit.analyze` |
 | `run_quality_checks` | `quality` | After pushing a commit |
+| `submit_security_scan` | `quality` | After the checks pass: the baseline once per run, then each checked commit |
 | `submit_review` | `review` | After the checklist review |
 | `record_pull_request` | `pull_request` | After the PR is found or created |
 
@@ -181,12 +182,65 @@ flowchart LR
 
 | Rule | Value | Behaviour |
 |---|---|---|
-| Stage tool budget | repo_scan 15, scope 20, spec 15, plan 15, build 30, quality 20, review 10, pull_request 10, others 25 | Counts the run owner's Build Room calls while the run is `active`. When the budget is used up, the harness logs `budget_exceeded` and escalates the run. |
+| Stage tool budget | repo_scan 15, scope 20, spec 15, plan 15, build 30, quality 30, review 10, pull_request 10, others 25 | Counts the run owner's Build Room calls while the run is `active`. When the budget is used up, the harness logs `budget_exceeded` and escalates the run. |
 | Fresh budget | on every stage visit, and on human resume | `run.data.usage.<stage>.total_calls` keeps the full history for cost reporting |
 | Unmetered | `escalate`, `wait_for_approval` | Stopping and waiting always work. Gate polling is not counted (the run is not `active`). |
 | Consecutive rejected calls | 3 per stage | A blocked tool, a missing requirement or a validation error each counts. Any successful call resets the counter. |
 | Other members | | Viewers' calls on someone else's run don't use the owner's budget and can't escalate it |
 | Check fix attempts | `checks.max_retries` (3) | Unchanged |
+
+### Quality checks (`pipeline.yaml` → `checks`)
+
+The server runs these on the pushed commit, in this order. Commands come from repo detection only.
+
+| Policy | Checks | Not detected | Detected |
+|---|---|---|---|
+| `required` | `build`, `test` | fails (`not_detected`) | must pass |
+| `required_if_detected` | `lint`, `typecheck` | not run (`skipped`, `not_detected`) | must pass; a missing tool fails too. If the repo scan found the command and the commit removed it: fails (`removed_since_scan`) |
+| `optional` | `secrets` (gitleaks) | skipped | must pass; skipped if the tool is missing |
+
+Detection: `typecheck` is a `typecheck`/`type-check` npm script, or `npx --no tsc --noEmit` when `tsconfig.json`
+and `typescript` exist; for Python, `mypy` or `pyright` when the repo configures them. Python `lint` is ruff when
+configured. .NET, Go and Java type errors fail `build`.
+
+Every step is observable:
+
+| Where | What |
+|---|---|
+| Events (`raw/events.jsonl`, dashboard Activity and Quality panel, live) | `checks_started` (attempt, commit, planned checks with policy and command), one `check_step` per install/check (status, `reason`, exit code, duration, log ref), then `checks_completed` |
+| Artifacts | `attempt-<n>.patch` and `attempt-<n>-<check>.log` (masked) |
+| Server log (`buildroom.checks`, level from `BUILDROOM_LOG_LEVEL`, default INFO) | One line per planned set, step and outcome. Never check output. |
+| Dev report | Check table with policy and reason, "Not run", quality config changes, UI evidence |
+| Agent notes (`log_progress`) | Builder: each local test run. Fixer: failing checks and root cause per attempt. Reviewer: each Playwright scenario. |
+
+Reasons: `not_detected`, `not_installed`, `not_allowed`, `timeout`, `removed_since_scan`, `lockfile_unchanged` (install).
+
+`config_changes` lists changed files that steer lint, typecheck, tests or CI (eslint/prettier/tsconfig/jest/vitest/
+playwright config, ruff/mypy/pyright/pytest config, `setup.cfg`, `.github/workflows/*`). Dependency manifests are not
+listed; a removed lint or typecheck script still fails as `removed_since_scan`.
+It is a warning: the Reviewer must justify each one.
+
+UI checks use the Playwright MCP only (Reviewer). `submit_review` takes `ui_evidence`
+(`ac_id`, `method: observed|code_read`, `result: pass|fail`, `note`); a `fail` sends the run back to build.
+
+KODEM security scan (same stage, after the checks pass). The Fixer follows
+`.github/prompts/kodem-security-scan.prompt.md` on the developer's machine and reports with
+`submit_security_scan`. `quality` requires `checks_passed` **and** `security_passed`:
+
+| Rule | Behaviour |
+|---|---|
+| Baseline | Once per run the base commit (`repo_profile.base_sha`) is scanned (`target='baseline'`). |
+| Change scan | Must scan the commit whose checks passed. A new commit needs passing checks and a new scan. |
+| Pass / fail | Fails only on findings at `security.fail_on` (critical, high) that are not in the baseline (same scan, CVE or rule, package or file). Medium findings are reported only. |
+| Fixing | The run stays in `quality`. The Fixer upgrades to the fixed version or fixes the code, pushes, reruns the checks and scans again. Suppressing findings is not allowed. |
+| Limits | `security.max_rounds` (3) failed scans; the 4th escalates. A scan that cannot run (auth error, Opengrep prompt, scanner error) escalates at once. Rounds reset on human resume, change requests and when review or release sends the run back. |
+| Evidence | Events `security_baseline_recorded`, `security_passed`, `security_failed`; artifacts `security-baseline.txt`, `security-<n>.txt`; dev report section "Security scan (KODEM)"; Quality panel; "Security (KODEM)" section of the pull request. |
+| Trust | Counts and findings are reported by the agent (like `/speckit.analyze`). The scanner output is stored, and the human release gate is the backstop. |
+| Timing | Each scan reports `duration_s` (stopwatch around the KODEM command). Each change scan stores `timing` from the events: `first` round = passing checks (or baseline) to scan; `fix` round = failed scan → fix pushed (`fix_s`) → checks pass (`checks_s`, all attempts) → scan submitted (`rescan_s`), `total_s`. Shown per round in the dev report and Quality panel; metrics `security.scan.<type>` and `security.fix_round`. |
+
+One-time setup per developer: the KODEM CLI on Path (the Repo Scout warns if this VS Code session cannot find it;
+restart VS Code after changing Path), signed in from a
+terminal, and Opengrep downloaded once so SAST never prompts.
 
 ## 6. AIDLC and SDD mapping
 
@@ -197,7 +251,7 @@ flowchart LR
 | "A prior yes does not authorize a changed payload" (12) | A change request cancels the pending approval and clears later results. A rejection sends the run back and needs approval again. |
 | Implement only approved scope; keep checks honest (07) | Builder follows the approved tasks.md. Fixer never skips or deletes tests, never lowers thresholds and never changes Sonar issue status. |
 | Independent review (07) | The AI reviewer is evidence only. The builder who started the build approves the release; the merge on GitHub still follows the repo's own review rules. |
-| Distinguish observed results from agent reports (07) | Reviewer marks Playwright-observed results separately. Checks run on the server, on the pushed commit. |
+| Distinguish observed results from agent reports (07) | Reviewer records `ui_evidence` per UI criterion as `observed` (Playwright) or `code_read`. Checks run on the server, on the pushed commit. |
 | Stop when failure repeats without progress (07, 12) | `max_consecutive_errors`, the tool budget and the check retry limit all escalate to a human |
 | Receipt before retrying an outward write (14) | `start_run` `client_key`, a single PR per run, a Jira comment only if none mentions the run id |
 | Budgets, work limits, stop controls (12, "proposed autonomy") | Stage tool budgets, size limits (5 AC / 8 tasks / ~10 files) and `escalate` |
@@ -346,3 +400,37 @@ Changes:
 - `pipeline.yaml`: `allow_self_approval` removed; `approver` role removed; viewers can no longer approve.
 - `harness/store.py`: existing `approver` members are migrated to `builder` on start-up.
 - UI: the approval card is shown to the build's owner only.
+
+### Iteration 4 (2026-12-09)
+Decisions:
+- `lint` and `typecheck` are mandatory when detected and not run otherwise (`checks.required_if_detected`).
+- Playwright stays MCP-only (Reviewer evidence). KODEM stays an IDE extension used by the build owner
+  (superseded in iteration 5).
+- Quality config changes are a warning for the Reviewer, not a failure.
+
+Changes:
+- `harness/repo.py`: `typecheck` detection (npm script / tsc, mypy, pyright) and configured ruff lint.
+- `harness/checks.py`: check policies and reasons, `checks_started`/`check_step` events, server log lines,
+  recorded install skips, `config_changes`.
+- `harness/workflow.py`, `harness/mcp_server.py`: step events, `ui_evidence` in `submit_review`,
+  `config_changes` in the review context.
+- Views and UI: policy/reason columns, live attempt progress, config changes, UI evidence.
+
+### Iteration 5 (2026-12-09)
+Decisions:
+- The KODEM scan is part of the `quality` stage, run by the Fixer after the checks pass. No new stage.
+- Only new critical/high findings (compared with a baseline scan of the base commit) fail. 3 failed rounds,
+  then escalation. The scan procedure only works inside a Build Room run.
+
+Changes:
+- `pipeline.yaml`: `quality` requires `security_passed`, allows `submit_security_scan`, budget 30; `security:` rules.
+- `harness/workflow.py`, `harness/mcp_server.py`: `submit_security_scan`, baseline diff, sha binding, rounds limit.
+- Views and UI: security entries in Testing, dev report section, Quality panel box.
+- Agents: the KODEM procedure moved to `.github/prompts/kodem-security-scan.prompt.md` (the Fixer follows it);
+  Repo Scout warns if the CLI is missing; Reviewer reads the result.
+
+### Cleanup (2026-12-10)
+- Removed: unused `SEVERITIES`, duplicate `artifact_ref` on scan results, full findings in scan events (kept in
+  run data), live attempt-progress views (the Activity feed shows each `check_step`), `package.json` and
+  `pyproject.toml` from `config_changes`.
+- The Repo Scout no longer escalates when the KODEM CLI is missing; it warns, and the quality stage escalates.

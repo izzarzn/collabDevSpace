@@ -67,11 +67,11 @@ stages:
     tool_budget: 30
 
   - id: quality
-    title: Quality checks
+    title: Quality checks and security scan
     agent: fixer
-    requires: [checks_passed]
-    tools: [run_quality_checks]
-    tool_budget: 20
+    requires: [checks_passed, security_passed]
+    tools: [run_quality_checks, submit_security_scan]
+    tool_budget: 30
 
   - id: review
     title: AI review
@@ -126,8 +126,20 @@ checks:
   timeout_seconds: 900
   # Checks that must pass. A required check with no command detected fails.
   required: [build, test]
+  # Must pass when the repo has a command for them; not run otherwise. Removing a command that the
+  # repo scan found fails the check.
+  required_if_detected: [lint, typecheck]
   # Checks that run when a command/tool is available, and are skipped otherwise.
-  optional: [lint, secrets]
+  optional: [secrets]
+
+# KODEM scans in the quality stage, run by the Fixer in VS Code after the checks pass
+# (procedure: .github/prompts/kodem-security-scan.prompt.md).
+security:
+  scans: [open_source, code]
+  # Only findings that are not in the base commit's baseline scan fail; other severities are reported.
+  fail_on: [critical, high]
+  # Failed scan rounds before the run is escalated to a human.
+  max_rounds: 3
 
 # Spec-Driven Development with GitHub Spec Kit (AIDLC: specify -> clarify -> plan -> tasks -> analyze -> implement).
 sdd:

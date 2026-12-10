@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import logging
+import os
 import sys
 from pathlib import Path
 
@@ -69,6 +71,8 @@ def main(argv: list[str] | None = None) -> int:
 
         from .api import create_app
 
+        logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+        logging.getLogger("buildroom").setLevel(os.getenv("BUILDROOM_LOG_LEVEL", "INFO").upper())
         uvicorn.run(create_app(settings), host=args.host, port=args.port)
         return 0
 

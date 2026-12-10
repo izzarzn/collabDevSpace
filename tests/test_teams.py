@@ -6,7 +6,7 @@ from dataclasses import replace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from test_workflow import ANALYSIS_OK, PASS, REVIEW_OK, pass_preview_gate, start, to_gate_plan
+from test_workflow import ANALYSIS_OK, PASS, REVIEW_OK, pass_preview_gate, pass_security, start, to_gate_plan
 
 from harness.api import create_app
 from harness.config import load_settings
@@ -35,6 +35,7 @@ def titles(sent):
 def build_and_review(engine, agent, run_id, findings=()):
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
     engine.advance(agent, run_id, "quality")
     ok = dict(REVIEW_OK, acceptance_criteria_tested=not findings)
     engine.submit_review(agent, run_id, ok, list(findings))

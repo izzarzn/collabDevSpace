@@ -25,7 +25,7 @@ from harness.projector import Projector
 from harness.repo import sync_workspace
 from harness.run_store import RunStore, repo_slug, validate_segment
 from harness.store import Store
-from test_workflow import PASS, REVIEW_OK, pass_preview_gate, start, to_gate_plan
+from test_workflow import PASS, REVIEW_OK, pass_preview_gate, pass_security, start, to_gate_plan
 
 KNOWN_SECRET = "s3cr3t-known-value"
 GH_TOKEN = "ghp_abcdefghijklmnopqrstuvwxyz123456"
@@ -78,6 +78,7 @@ def finish(engine, people, run_id: str) -> None:
     engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
@@ -477,6 +478,32 @@ def test_development_step_records_build_versions():
         ("build-v1", "superseded", "initial"), ("build-v2", "active", "review_failed#5")]
     assert dev["entries"][0]["superseded_by"] == "review_failed#5"
     assert dev["triggered_by"] == "review_failed#5" and dev["summary"] == "Fixed review findings"
+
+
+def test_security_scan_projection():
+    blocking = {"scan": "open_source", "severity": "high", "id": "CVE-2026-0001", "package": "lodash",
+                "version": "4.17.0", "fixed_version": "4.17.21"}
+    steps = [("run_started", "intake", {}), ("stage_started", "quality", {}),
+             ("security_baseline_recorded", "quality", {"sha": "abc1234", "counts": {"critical": 1, "high": 0, "medium": 0},
+                                                        "artifact_ref": "security-baseline.txt"}),
+             ("security_failed", "quality", {"id": "security-v1", "sha": "def5678", "passed": False,
+                                             "counts": {"critical": 1, "high": 1, "medium": 0},
+                                             "new_counts": {"critical": 0, "high": 1, "medium": 0},
+                                             "blocking": [blocking], "failed_rounds": 1,
+                                             "scan_durations": {"open_source": 10.0, "code": 25.5},
+                                             "timing": {"round": "first", "scan_s": 40.0},
+                                             "artifact_refs": ["security-1.txt"]})]
+    events = [{**raw_event("br-1", t, s, p), "seq": i} for i, (t, s, p) in enumerate(steps, 1)]
+    manifest_ = views.project_ui_manifest(events)
+    assert manifest_["security"]["passed"] is False and manifest_["security"]["blocking"] == 1
+    assert manifest_["steps"][2]["status"] == "failed"
+    assert manifest_["steps"][2]["summary"] == "Security scan: 1 new blocking finding(s)"
+    report = views.project_dev_report(events, None)
+    assert "## Security scan (KODEM)" in report and "1 critical, 0 high, 0 medium" in report
+    assert "| high | open_source | CVE-2026-0001 | lodash@4.17.0 | 4.17.21 |" in report
+    assert "[security-1.txt]" in report and "[security-baseline.txt]" in report
+    assert "| 1 (first) | `def5678` | failed | - | - | 40.0 | 35.5 | 40.0 |" in report
+    assert manifest_["security"]["scan_s"] == 35.5
 
 
 def test_path_validation_rejects_bad_segments():

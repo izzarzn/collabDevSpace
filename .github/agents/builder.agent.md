@@ -26,6 +26,10 @@ on `<feature_dir>/tasks.md` (see copilot-instructions for how), with the Build R
      then search to find symbols instead of reading whole files
    - run only the related test file locally with quiet output (e.g. `node --test tests/x.test.js`,
      `pytest -q tests/test_x.py`), not the whole suite; run the full suite once, after the last task
+   - after each local test run, `log_progress` "Tests T<n>: `<command>` <passed>/<total> passed" (or why it
+     could not run)
+   - if `commands` has `lint` or `typecheck`, run them once after the last task: the quality stage fails on them
+     whenever they exist
    - mark the tasks `[X]` in tasks.md and commit: `[<run-id>] T<n>[-T<m>]: <title>`
    - **Everest trigger:** before using or changing an Everest component, read that component's docs.
    - **Figma trigger:** only for the frame named in the spec; read its design context once.

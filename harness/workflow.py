@@ -30,11 +30,11 @@ STAGE_CONTEXT: dict[str, tuple[str, ...]] = {
     "spec": ("idea", "inputs", "conventions", "scope", "spec", "change_requests", "feature_context"),
     "plan": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos"),
     "build": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos"),
-    "quality": ("commands", "checks"),
-    "review": ("conventions", "spec", "plan", "checks"),
-    "pull_request": ("spec", "plan", "scope", "checks", "pull_request"),
+    "quality": ("commands", "checks", "security"),
+    "review": ("conventions", "spec", "plan", "checks", "security"),
+    "pull_request": ("spec", "plan", "scope", "checks", "security", "pull_request"),
 }
-VERSIONED = ("spec", "plan", "checks", "review")
+VERSIONED = ("spec", "plan", "checks", "security", "review")
 DISCUSSION_KINDS = ("comment", "suggestion")
 SUGGESTION_DECISIONS = ("in_progress", "approved", "rejected")
 MAX_DISCUSSION_ITEMS = 500
@@ -45,10 +45,13 @@ TEXT_TYPES = {".md", ".txt", ".json", ".csv", ".yaml", ".yml", ".log", ".feature
 # Binary types are accepted only when their leading bytes match the extension.
 BINARY_TYPES = {".pdf": (b"%PDF-",), ".docx": (b"PK\x03\x04",), ".xlsx": (b"PK\x03\x04",),
                 ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",)}
-_REQUIREMENT_KIND = {"spec": "spec", "plan": "plan", "checks_passed": "checks", "review_passed": "review"}
+_REQUIREMENT_KIND = {"spec": "spec", "plan": "plan", "checks_passed": "checks", "security_passed": "security",
+                     "review_passed": "review"}
 GRAPH_SOURCES = ("graph", "mixed", "cache")
 MAX_CONTEXT_FILES = 15
 MAX_INSPECTED_FILES = 40
+SEVERITY_ORDER = ("critical", "high", "medium")
+SCAN_PROCEDURE = ".github/prompts/kodem-security-scan.prompt.md"
 
 
 def _slug(text: str) -> str:
@@ -81,6 +84,34 @@ def versions(data: dict[str, Any], kind: str) -> list[dict[str, Any]]:
 def current(data: dict[str, Any], kind: str) -> dict[str, Any] | None:
     entries = versions(data, kind)
     return entries[-1] if entries and entries[-1]["status"] == "active" else None
+
+
+def _same_sha(a: str | None, b: str | None) -> bool:
+    """Full or abbreviated (7+ chars) commit ids of the same commit."""
+    if not a or not b or min(len(a), len(b)) < 7:
+        return False
+    return a.lower().startswith(b.lower()) or b.lower().startswith(a.lower())
+
+
+def finding_key(finding: dict[str, Any]) -> str:
+    """Identity of a finding across commits: scan, CVE or rule, and package or file (not the line)."""
+    where = finding.get("package") or finding.get("file") or ""
+    return "|".join((finding["scan"], str(finding["id"]).strip().lower(), str(where).strip().lower()))
+
+
+def _severity_counts(findings: list[dict[str, Any]]) -> dict[str, int]:
+    return {s: sum(f["severity"] == s for f in findings) for s in SEVERITY_ORDER}
+
+
+def _seconds(start: str, end: str) -> float:
+    return round(max((datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds(), 0.0), 1)
+
+
+def security_passed(data: dict[str, Any]) -> bool:
+    """The latest scan passed on the very commit whose checks passed (a new commit needs a new scan)."""
+    checks = current(data, "checks") or {}
+    security = current(data, "security") or {}
+    return bool(checks.get("passed") and security.get("passed") and _same_sha(security.get("sha"), checks.get("sha")))
 
 
 class Engine:
@@ -147,6 +178,7 @@ class Engine:
             "spec": bool(current(data, "spec")),
             "plan": bool(current(data, "plan")),
             "checks_passed": bool((current(data, "checks") or {}).get("passed")),
+            "security_passed": security_passed(data),
             "review_passed": bool((current(data, "review") or {}).get("passed")),
             "pull_request": bool(data.get("pull_request")),
         }
@@ -343,13 +375,42 @@ class Engine:
             "reference_repos": lambda: [r for r in (data.get("inputs") or {}).get("repos", [])
                                         if r.get("role") == "reference"],
             "checks": lambda: {**{k: checks.get(k) for k in ("sha", "passed", "summary")},
-                               "failed_attempts": data.get("checks_failed_attempts", 0)} if checks else None,
+                               "failed_attempts": data.get("checks_failed_attempts", 0),
+                               **({"config_changes": checks["config_changes"]} if checks.get("config_changes") else {})}
+            if checks else None,
+            "security": lambda: self._security_context(data),
             "pull_request": lambda: data.get("pull_request"),
             "feature_context": lambda: {k: v for k, v in data["feature_context"].items() if k != "metrics"}
             if data.get("feature_context") else None,
         }
         context = {key: available[key]() for key in STAGE_CONTEXT.get(stage_id, ())}
         return {k: v for k, v in context.items() if v}
+
+    def _security_context(self, data: dict[str, Any]) -> dict[str, Any]:
+        rules = self.pipeline.security
+        checks = current(data, "checks") or {}
+        scan = current(data, "security")
+        baseline = data.get("security_baseline")
+        return {
+            "scans": rules.scans, "fail_on": rules.fail_on,
+            "base_sha": (data.get("repo_profile") or {}).get("base_sha"),
+            "baseline": {"counts": baseline["counts"]} if baseline else None,
+            "scan_commit": checks.get("sha") if checks.get("passed") else None,
+            "last_scan": {k: scan.get(k) for k in ("sha", "passed", "counts", "new_counts", "blocking")} if scan else None,
+            "rounds_left": max(rules.max_rounds - data.get("security_failed_rounds", 0), 0),
+        }
+
+    def _security_hint(self, run: dict[str, Any]) -> str:
+        data = run["data"]
+        checks = current(data, "checks") or {}
+        if not checks.get("passed"):
+            return f"When the checks pass, run the KODEM scans ({SCAN_PROCEDURE}) and call submit_security_scan."
+        steps = []
+        if not data.get("security_baseline"):
+            base = (data.get("repo_profile") or {}).get("base_sha", "")
+            steps.append(f"scan base commit {base[:12]} and call submit_security_scan with target='baseline'")
+        steps.append(f"scan commit {checks['sha'][:12]} and call submit_security_scan with target='change'")
+        return f"KODEM ({SCAN_PROCEDURE}): " + ", then ".join(steps) + "."
 
     def record_usage(self, run_id: str, response_chars: int) -> str | None:
         """Add a tool response's size to the stage usage (calls are metered by guard_tool); together they are
@@ -385,6 +446,7 @@ class Engine:
             "plan": f"Write {folder}/plan.md and {folder}/tasks.md, then call submit_plan with the tasks"
                     + (" and the analyze result." if self.pipeline.sdd and self.pipeline.sdd.require_analysis else "."),
             "checks_passed": f"Commit, push branch '{run['branch']}', then call run_quality_checks with the commit sha.",
+            "security_passed": self._security_hint(run) if "security_passed" in missing else "",
             "review_passed": "Review the change with the checklist and call submit_review.",
             "pull_request": "Open the pull request (or reuse the existing one) and call record_pull_request.",
         }
@@ -581,6 +643,8 @@ class Engine:
                 data.setdefault("triggers", {})[kind] = trigger
                 if kind == "checks":
                     data["checks_failed_attempts"] = 0
+                if kind == "security":
+                    data["security_failed_rounds"] = 0
         if superseded:
             self._event(conn, run, "entries_superseded", SYSTEM, {"entries": superseded, "triggered_by": trigger})
 
@@ -733,6 +797,7 @@ class Engine:
             if usage:  # a human resumed the run: new budget and error allowance for this stage
                 usage.update(calls=0, errors=0)
             run["data"]["checks_failed_attempts"] = 0
+            run["data"]["security_failed_rounds"] = 0
             self._event(conn, run, "run_resumed", member, {"note": note[:1000]})
             self.store.update_run(conn, run)
         return {"status": run["status"], "current_stage": run["current_stage"]}
@@ -953,6 +1018,12 @@ class Engine:
             raise HarnessError("No repo profile. The repo scan must run first.")
         return run
 
+    def record_check_event(self, member: Member, run_id: str, type: str, payload: dict[str, Any]) -> None:
+        """Live progress of a check attempt (checks_started, check_step); the outcome is recorded by record_checks."""
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            self._event(conn, run, type, member, payload)
+
     def record_checks(self, member: Member, run_id: str, sha: str, outcome: dict[str, Any]) -> dict[str, Any]:
         escalate_reason = None
         with self.store.tx() as conn:
@@ -967,6 +1038,7 @@ class Engine:
                 "sha": sha, "passed": outcome["passed"], "summary": outcome["summary"],
                 "failed_attempts": failed_attempts,
                 "tests": {k: tests.get(k) for k in ("source", "passed", "failed", "skipped", "total")},
+                "config_changes": compact["config_changes"],
                 "artifact_refs": compact["artifact_refs"],
             })
             data["checks_failed_attempts"] = failed_attempts
@@ -982,23 +1054,136 @@ class Engine:
             "attempt": entry["attempt"],
             "summary": outcome["summary"],
             "results": compact_results(outcome["results"], self.pipeline.policies.max_output_chars),
+            **({"config_changes": compact["config_changes"]} if compact["config_changes"] else {}),
             "fix_attempts_left": attempts_left,
             "escalated": bool(escalate_reason),
             "next_step": "Stop. A human must help; the run is escalated." if escalate_reason else self.guidance(
                 self.store.get_run(run_id)),
         }
 
-    def submit_review(self, member: Member, run_id: str, checklist: dict[str, bool], findings: list[str]) -> dict:
+    def _security_timing(self, run_id: str, at: str) -> dict[str, Any]:
+        """Wall-clock split of the round that this change scan ends, taken from the run's events.
+        fix round: last failed scan -> fix pushed (first checks_started) -> checks pass -> this scan.
+        first round: last passing checks (or the baseline, if later) -> this scan."""
+        found = {t: self.store.find_events(t, run_id) for t in (
+            "security_passed", "security_failed", "security_baseline_recorded", "checks_started", "checks_completed")}
+
+        def pick(types: tuple[str, ...], after: int, newest: bool) -> dict[str, Any] | None:
+            events = [e for t in types for e in found[t] if e["id"] > after]
+            return (max if newest else min)(events, key=lambda e: e["id"]) if events else None
+
+        previous = pick(("security_passed", "security_failed"), 0, newest=True)
+        if previous and previous["type"] == "security_failed":
+            start = previous["created_at"]
+            pushed = pick(("checks_started",), previous["id"], newest=False)
+            checked = pick(("checks_completed",), previous["id"], newest=True)
+            timing: dict[str, Any] = {
+                "round": "fix", "total_s": _seconds(start, at),
+                "check_attempts": sum(e["id"] > previous["id"] for e in found["checks_completed"])}
+            if pushed:
+                timing["fix_s"] = _seconds(start, pushed["created_at"])
+            if pushed and checked:
+                timing["checks_s"] = _seconds(pushed["created_at"], checked["created_at"])
+            if checked:
+                timing["rescan_s"] = _seconds(checked["created_at"], at)
+            return timing
+        anchor = pick(("checks_completed", "security_baseline_recorded"), 0, newest=True)
+        return {"round": "first", **({"scan_s": _seconds(anchor["created_at"], at)} if anchor else {})}
+
+    def submit_security_scan(self, member: Member, run_id: str, target: str, sha: str, scans: list[dict[str, Any]],
+                             findings: list[dict[str, Any]], artifact_ref: str | None = None) -> dict[str, Any]:
+        """Record a KODEM scan. 'baseline' scans the base commit once per run; 'change' scans the commit whose
+        checks passed and fails on findings at fail_on severities that the baseline does not have."""
+        rules = self.pipeline.security
+        reported = {s["type"]: s for s in scans}
+        missing = [t for t in rules.scans if t not in reported]
+        if missing:
+            raise HarnessError(f"Report every configured KODEM scan. Missing: {', '.join(missing)}.")
+        if any(f["scan"] not in reported for f in findings):
+            raise HarnessError("Every finding must belong to a reported scan.")
+        broken = [s for t, s in reported.items() if t in rules.scans and s["status"] != "completed"]
+        durations = {t: s["duration_s"] for t, s in reported.items() if s.get("duration_s") is not None}
+        escalate_reason = None
+        result: dict[str, Any] = {}
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            self._require_stage(run, "security_passed")
+            data = run["data"]
+            if broken:
+                escalate_reason = "KODEM scan could not run (a human must fix the scanner setup): " + "; ".join(
+                    f"{s['type']}: {s.get('error') or 'failed'}" for s in broken)
+                result = {"passed": False}
+            elif target == "baseline":
+                base = (data.get("repo_profile") or {}).get("base_sha")
+                if not _same_sha(sha, base):
+                    raise HarnessError(f"The baseline must scan the base commit {str(base)[:12]}, not {sha[:12]}.")
+                counts = _severity_counts(findings)
+                data["security_baseline"] = {"sha": base, "keys": sorted({finding_key(f) for f in findings}),
+                                             "counts": counts, "scan_durations": durations,
+                                             "artifact_ref": artifact_ref, "at": now()}
+                self._event(conn, run, "security_baseline_recorded", member,
+                            {"sha": base, "counts": counts, "scan_durations": durations, "artifact_ref": artifact_ref})
+                result = {"baseline_recorded": True, "counts": counts}
+            else:
+                baseline = data.get("security_baseline")
+                if not baseline:
+                    raise HarnessError("Scan the base commit first and submit it with target='baseline'.")
+                checks = current(data, "checks")
+                if not checks or not checks.get("passed"):
+                    raise HarnessError("Run the quality checks until they pass, then scan that commit.")
+                if not _same_sha(sha, checks["sha"]):
+                    raise HarnessError(f"Scan the commit the checks passed on ({checks['sha'][:12]}), not {sha[:12]}.")
+                known = set(baseline["keys"])
+                new = [f for f in findings if finding_key(f) not in known]
+                blocking = [f for f in new if f["severity"] in rules.fail_on]
+                passed = not blocking
+                rounds = data.get("security_failed_rounds", 0) + (0 if passed else 1)
+                data["security_failed_rounds"] = rounds
+                timing = self._security_timing(run_id, now())
+                if timing["round"] == "fix":
+                    METRICS.observe_ms("security.fix_round", timing["total_s"] * 1000)
+                entry = self._append_version(run, "security", {
+                    "sha": checks["sha"], "passed": passed, "counts": _severity_counts(findings),
+                    "new_counts": _severity_counts(new), "blocking": blocking[:50], "findings": findings[:200],
+                    "failed_rounds": rounds, "scan_durations": durations, "timing": timing,
+                    "artifact_refs": [artifact_ref] if artifact_ref else [],
+                })
+                self._event(conn, run, "security_passed" if passed else "security_failed", member,
+                            {k: v for k, v in entry.items() if k != "findings"})
+                if not passed and rounds > rules.max_rounds:
+                    escalate_reason = (f"New {'/'.join(rules.fail_on)} KODEM findings remain after "
+                                       f"{rules.max_rounds} fix rounds.")
+                result = {"passed": passed, "counts": entry["counts"], "new_counts": entry["new_counts"],
+                          "blocking": blocking[:20], "rounds_left": max(rules.max_rounds - rounds, 0), "timing": timing}
+            self.store.update_run(conn, run)
+        for scan_type, seconds in durations.items():
+            METRICS.observe_ms(f"security.scan.{scan_type}", seconds * 1000)
+        if escalate_reason:
+            self.escalate(SYSTEM, run_id, escalate_reason)
+            return {**result, "escalated": True, "next_step": "Stop. A human must help; the run is escalated."}
+        return {**result, "escalated": False, "next_step": self.guidance(self.store.get_run(run_id))}
+
+    def submit_review(self, member: Member, run_id: str, checklist: dict[str, bool], findings: list[str],
+                      ui_evidence: list[dict[str, str]] | None = None) -> dict:
         required = ("acceptance_criteria_tested", "conventions_followed", "security_ok", "no_secrets")
         missing = [k for k in required if k not in checklist]
         if missing:
             raise HarnessError(f"Review checklist must include: {', '.join(missing)}.")
-        passed = all(checklist[k] for k in required)
+        ui_evidence = (ui_evidence or [])[:20]
+        findings = list(findings) + [
+            f"{e['ac_id']}: UI check failed ({e['method']}){': ' + e['note'] if e.get('note') else ''}"
+            for e in ui_evidence if e["result"] == "fail"]
+        passed = all(checklist[k] for k in required) and all(e["result"] == "pass" for e in ui_evidence)
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "review_passed")
+            spec = current(run["data"], "spec")
+            known = {c["id"] for c in spec["acceptance_criteria"]} if spec else set()
+            unknown = sorted({e["ac_id"] for e in ui_evidence} - known)
+            if unknown:
+                raise HarnessError(f"ui_evidence names unknown acceptance criteria: {unknown}. Use ids from the spec.")
             review = self._append_version(run, "review", {"passed": passed, "checklist": checklist,
-                                                          "findings": findings[:50]})
+                                                          "findings": findings[:50], "ui_evidence": ui_evidence})
             event, _ = self._event(conn, run, "review_passed" if passed else "review_failed", member, review)
             if not passed:
                 # Send the work back to the build stage to fix the findings.

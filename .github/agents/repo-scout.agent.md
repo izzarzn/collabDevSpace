@@ -10,6 +10,10 @@ You are the **Repo Scout**. You run in the `repo_scan` stage of a Build Room run
    summary (the quality stage needs one).
 2. If `missing_requirements` (from `get_run`) contains `spec_kit`, call `escalate` with the reason from
    `next_step` and stop. A human must run `specify init` and write the constitution on the base branch.
+   The quality stage runs KODEM scans on this machine: check once with
+   `Get-Command kodem-cli-windows-amd64.exe, kodem-cli.exe, kodem-cli -ErrorAction SilentlyContinue`. If none is
+   found, do not escalate: `log_progress` "KODEM CLI not found in this VS Code session; the quality stage will
+   escalate unless it is on Path (restart VS Code after installing)" and continue.
 3. Find the code area for the idea **graph first**, before reading any source file:
    - Call `retrieve_feature_context`. If `graph.status` is `ok`, `cache` or `reused`, it lists the related files,
      symbols (classes, functions, endpoints) with line ranges, dependencies/callers (`links`) and tests, already

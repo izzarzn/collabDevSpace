@@ -28,10 +28,13 @@ STAGE_STEPS = {
 ENTRY_EVENTS = {
     "spec_submitted": ("spec", "Discovery"), "plan_submitted": ("plan", "Discovery"),
     "checks_completed": ("checks", "Testing"), "checks_passed": ("checks", "Testing"),
-    "checks_failed": ("checks", "Testing"), "review_passed": ("review", "Validation"),
+    "checks_failed": ("checks", "Testing"), "security_passed": ("security", "Testing"),
+    "security_failed": ("security", "Testing"), "review_passed": ("review", "Validation"),
     "review_failed": ("review", "Validation"), "pull_request_recorded": ("pull_request", "PR"),
 }
 BACK_TRIGGERS = {"approval_rejected", "review_failed", "change_requested"}
+# Progress events of a check attempt; checks_completed carries their outcome.
+CHECK_PROGRESS = {"checks_started", "check_step"}
 RUN_STATUS = {
     "run_started": "active", "approval_requested": "waiting_approval", "approval_approved": "active",
     "approval_rejected": "active", "change_requested": "active", "run_escalated": "escalated",
@@ -47,6 +50,17 @@ def _one_line(value: Any, limit: int = 300) -> str:
 
 def _cell(value: Any, limit: int = 120) -> str:
     return _one_line(value, limit).replace("|", "\\|") or "-"
+
+
+def _severity_line(counts: dict[str, Any] | None) -> str:
+    counts = counts or {}
+    return ", ".join(f"{_cell(counts.get(s, 0))} {s}" for s in ("critical", "high", "medium"))
+
+
+def _scan_seconds(durations: dict[str, Any] | None) -> float | None:
+    """Total seconds the KODEM commands ran, as timed by the agent."""
+    values = [v for v in (durations or {}).values() if isinstance(v, (int, float))]
+    return round(sum(values), 1) if values else None
 
 
 def _checks_passed(event: dict[str, Any]) -> bool:
@@ -65,6 +79,10 @@ def _entry_summary(kind: str, payload: dict[str, Any], event: dict[str, Any]) ->
         return _one_line(payload.get("summary", "")) + counts
     if kind == "review":
         return "Review passed" if payload.get("passed") else f"{len(payload.get('findings', []))} finding(s)"
+    if kind == "security":
+        blocking = len(payload.get("blocking", []))
+        return "Security scan: no new blocking findings" if payload.get("passed") else \
+            f"Security scan: {blocking} new blocking finding(s)"
     return f"Pull request #{payload.get('number')}"
 
 
@@ -81,6 +99,8 @@ def project_ui_manifest(events: list[dict[str, Any]]) -> dict[str, Any]:
     criteria: list[dict[str, str]] = []
     feedback: list[dict[str, Any]] = []
     checks: list[dict[str, Any]] = []
+    security: dict[str, Any] | None = None
+    testing_failed = False
     review: dict[str, Any] | None = None
     pull_request: dict[str, Any] | None = None
     approvals = 0
@@ -146,6 +166,13 @@ def project_ui_manifest(events: list[dict[str, Any]]) -> dict[str, Any]:
                                "summary": payload.get("summary"), "tests": payload.get("tests"),
                                "secret_scan": results.get("secrets", "not_run"),
                                "changed_files": len(payload.get("changed_files", []))})
+                testing_failed = not checks[-1]["passed"]
+            elif kind == "security":
+                security = {"passed": bool(payload.get("passed")), "sha": payload.get("sha"),
+                            "counts": payload.get("counts"), "new_counts": payload.get("new_counts"),
+                            "blocking": len(payload.get("blocking", [])), "timing": payload.get("timing"),
+                            "scan_s": _scan_seconds(payload.get("scan_durations"))}
+                testing_failed = not security["passed"]
             elif kind == "review":
                 review = {"passed": bool(payload.get("passed")), "findings": list(payload.get("findings", []))[:20]}
             elif kind == "pull_request":
@@ -172,7 +199,7 @@ def project_ui_manifest(events: list[dict[str, Any]]) -> dict[str, Any]:
             step["status"] = "done"
         elif i == current_index:
             step["status"] = {"waiting_approval": "waiting", "escalated": "escalated"}.get(status, "active")
-            if name == "Testing" and checks and not checks[-1]["passed"] and step["status"] == "active":
+            if name == "Testing" and testing_failed and step["status"] == "active":
                 step["status"] = "failed"
         step["summary"] = step["entries"][-1]["summary"] if step["entries"] else ""
 
@@ -183,6 +210,7 @@ def project_ui_manifest(events: list[dict[str, Any]]) -> dict[str, Any]:
         "acceptance_criteria": criteria,
         "checks": {"attempts": len(checks), "failed_attempts": sum(not c["passed"] for c in checks),
                    "last": checks[-1] if checks else None},
+        "security": security,
         "review": review, "pull_request": pull_request, "approvals": approvals,
         "feedback": feedback, "artifacts": artifacts,
     }
@@ -219,12 +247,18 @@ def project_dev_report(events: list[dict[str, Any]], synthesis_cache: dict[str, 
         last = checks[-1].get("payload") or {}
         out += ["", f"Latest check run (attempt {last.get('attempt', len(checks))}, commit "
                     f"`{_one_line(last.get('sha'))[:12]}`):", "",
-                "| Check | Command | Status | Exit | Duration (s) | Log |", "|---|---|---|---|---|---|"]
+                "| Check | Policy | Command | Status | Reason | Exit | Duration (s) | Log |",
+                "|---|---|---|---|---|---|---|---|"]
         for r in last.get("results", []):
             log_ref = r.get("log_ref")
             link = f"[{log_ref}](../raw/artifacts/{log_ref})" if log_ref else "-"
-            out.append(f"| {_cell(r.get('name'))} | `{_cell(r.get('command'))}` | {_cell(r.get('status'))} | "
-                       f"{_cell(r.get('exit_code'))} | {_cell(r.get('duration_s'))} | {link} |")
+            out.append(f"| {_cell(r.get('name'))} | {_cell(r.get('policy'))} | `{_cell(r.get('command'))}` | "
+                       f"{_cell(r.get('status'))} | {_cell(r.get('reason'))} | {_cell(r.get('exit_code'))} | "
+                       f"{_cell(r.get('duration_s'))} | {link} |")
+        not_run = [f"{r.get('name')} ({r.get('reason') or 'skipped'})" for r in last.get("results", [])
+                   if r.get("status") == "skipped"]
+        if not_run:
+            out += ["", f"Not run: {_one_line(', '.join(not_run))}."]
     if not scans and not checks:
         out.append("No commands run yet.")
     out.append("")
@@ -239,6 +273,11 @@ def project_dev_report(events: list[dict[str, Any]], synthesis_cache: dict[str, 
     out += ["", "### Modified (latest check run)", ""]
     changed = (checks[-1].get("payload") or {}).get("changed_files", []) if checks else []
     out += [f"- {_one_line(f.get('status'))} `{_one_line(f.get('path'))}`" for f in changed] or ["None captured yet."]
+    out.append("")
+
+    out += ["### Quality config changed (latest check run)", ""]
+    config = (checks[-1].get("payload") or {}).get("config_changes", []) if checks else []
+    out += [f"- `{_one_line(p)}`" for p in config] or ["None."]
     out.append("")
 
     out += ["## Test metrics", ""]
@@ -266,8 +305,56 @@ def project_dev_report(events: list[dict[str, Any]], synthesis_cache: dict[str, 
         out.append("Not run yet.")
     out.append("")
 
+    out += ["## Security scan (KODEM)", ""]
+    baseline = (by_type.get("security_baseline_recorded") or [None])[-1]
+    security_scans = by_type.get("security_passed", []) + by_type.get("security_failed", [])
+    if baseline:
+        b = baseline.get("payload") or {}
+        out.append(f"- Baseline (base commit `{_one_line(b.get('sha'))[:12]}`): {_severity_line(b.get('counts'))}"
+                   + (f"; KODEM scan {_scan_seconds(b.get('scan_durations'))}s" if b.get("scan_durations") else ""))
+    if security_scans:
+        s = max(security_scans, key=lambda e: e["seq"]).get("payload") or {}
+        out += [f"- Latest scan (commit `{_one_line(s.get('sha'))[:12]}`): "
+                f"{'passed' if s.get('passed') else '**failed**'}; all {_severity_line(s.get('counts'))}; "
+                f"new {_severity_line(s.get('new_counts'))}; failed rounds {_cell(s.get('failed_rounds'))}"]
+        if s.get("blocking"):
+            out += ["", "| Severity | Scan | Id | Where | Fix |", "|---|---|---|---|---|"]
+            for f in s["blocking"]:
+                where = f"{f.get('package')}@{f.get('version')}" if f.get("package") else \
+                    f"{f.get('file')}:{f.get('line') if f.get('line') is not None else ''}"
+                fix = f.get("fixed_version") or f.get("fix")
+                out.append(f"| {_cell(f.get('severity'))} | {_cell(f.get('scan'))} | {_cell(f.get('id'))} | "
+                           f"{_cell(where)} | {_cell(fix)} |")
+        out += ["", "Rounds (seconds; fix = failed scan to fix pushed, checks = all check attempts until they pass, "
+                    "rescan = checks passed to scan submitted, KODEM = the scanner itself):", "",
+                "| Round | Commit | Result | Fix | Checks | Rescan | KODEM | Total |", "|---|---|---|---|---|---|---|---|"]
+        for i, e in enumerate(sorted(security_scans, key=lambda e: e["seq"]), 1):
+            p = e.get("payload") or {}
+            t = p.get("timing") or {}
+            check_time = f"{t['checks_s']} ({t.get('check_attempts')}x)" if "checks_s" in t else None
+            out.append(f"| {i} ({_cell(t.get('round'))}) | `{_cell(p.get('sha'))[:12]}` | "
+                       f"{'passed' if p.get('passed') else 'failed'} | {_cell(t.get('fix_s'))} | {_cell(check_time)} | "
+                       f"{_cell(t.get('rescan_s', t.get('scan_s')))} | {_cell(_scan_seconds(p.get('scan_durations')))} | "
+                       f"{_cell(t.get('total_s', t.get('scan_s')))} |")
+    if not baseline and not security_scans:
+        out.append("Not run yet.")
+    out.append("")
+
+    out += ["## UI evidence (review)", ""]
+    reviews = by_type.get("review_passed", []) + by_type.get("review_failed", [])
+    evidence = (max(reviews, key=lambda e: e["seq"]).get("payload") or {}).get("ui_evidence", []) if reviews else []
+    if evidence:
+        out += ["| AC | Method | Result | Note |", "|---|---|---|---|"]
+        out += [f"| {_cell(e.get('ac_id'))} | {_cell(e.get('method'))} | {_cell(e.get('result'))} | {_cell(e.get('note'))} |"
+                for e in evidence]
+    else:
+        out.append("None recorded.")
+    out.append("")
+
     out += ["## Patches and logs", ""]
-    refs = sorted({ref for e in checks for ref in (e.get("payload") or {}).get("artifact_refs", [])})
+    refs = sorted({ref for e in [*checks, *security_scans] for ref in (e.get("payload") or {}).get("artifact_refs", [])}
+                  | ({(baseline.get("payload") or {}).get("artifact_ref")} if baseline else set())
+                  - {None})
     out += [f"- [{ref}](../raw/artifacts/{ref})" for ref in refs] or ["None yet."]
     out.append("")
 
@@ -327,7 +414,8 @@ def _digest(events: list[dict[str, Any]], limit: int = 30_000) -> str:
 
     rows = [{"seq": e["seq"], "type": e.get("type"), "actor": e.get("actor"), "stage": e.get("stage"),
              "payload": trim(e.get("payload") or {})}
-            for e in events if not str(e.get("type", "")).startswith("notification_")][-150:]
+            for e in events if not str(e.get("type", "")).startswith("notification_")
+            and e.get("type") not in CHECK_PROGRESS][-150:]
     return json.dumps(rows, ensure_ascii=False)[-limit:]
 
 
@@ -381,6 +469,15 @@ def _template_rationale(events: list[dict[str, Any]]) -> str:
         elif etype == "review_failed":
             lines.append(f"- Review found issues: {_one_line('; '.join(map(str, p.get('findings', []))))}. "
                          "The work went back to the build stage.")
+        elif etype == "security_baseline_recorded":
+            lines.append(f"- KODEM baseline of the base commit: {_severity_line(p.get('counts'))}.")
+        elif etype == "security_failed":
+            lines.append(f"- KODEM scan found {len(p.get('blocking', []))} new blocking finding(s) "
+                         f"(round {_one_line(p.get('failed_rounds'))}); the Fixer must resolve them.")
+        elif etype == "security_passed":
+            took = (p.get("timing") or {}).get("total_s")
+            lines.append("- KODEM scan passed: no new blocking findings"
+                         + (f" (fix round took {took}s)." if took is not None else "."))
         elif etype == "review_passed":
             lines.append("- AI review passed the checklist.")
         elif etype == "run_escalated":

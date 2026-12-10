@@ -4,7 +4,7 @@ import pytest
 
 from harness.policy import HarnessError, Member, PermissionDenied
 from harness.scope import AcceptanceCriterion, Analysis, Question, Task
-from harness.workflow import current
+from harness.workflow import current, security_passed
 
 CLEAR = {k: True for k in ("who", "what", "where", "data", "rules", "done", "size")}
 PASS = {"passed": True, "summary": "All checks passed.", "results": []}
@@ -14,6 +14,18 @@ SPEC_KIT = {"initialized": True, "constitution": True, "agents_md": True,
             "commands": ["analyze", "clarify", "implement", "plan", "specify", "tasks"]}
 PROFILE = {"stack": ["node"], "commands": {}, "spec_kit": SPEC_KIT}
 ANALYSIS_OK = Analysis(critical=0, high=0, constitution_ok=True, summary="Consistent.")
+SCANS = [{"type": "open_source", "status": "completed", "error": ""}, {"type": "code", "status": "completed", "error": ""}]
+
+
+def finding(severity="high", id_="CVE-2026-0001", package="lodash", scan="open_source", **extra):
+    return {"scan": scan, "severity": severity, "id": id_, "package": package, "version": "4.17.0",
+            "fixed_version": "4.17.21", "file": "", "line": None, "fix": "", **extra}
+
+
+def pass_security(engine, agent, run_id, sha="def5678", baseline=()):
+    """Record the baseline (base commit abc1234) and a clean scan of the checked commit."""
+    engine.submit_security_scan(agent, run_id, "baseline", "abc1234", SCANS, list(baseline))
+    return engine.submit_security_scan(agent, run_id, "change", sha, SCANS, list(baseline))
 
 # Role permissions without approvals, to keep the engine's role checks covered.
 STRICT_PERMISSIONS = {
@@ -77,10 +89,13 @@ def test_happy_path_reaches_done(engine, people):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
     pass_preview_gate(engine, people, run_id)
+    security = engine.agent_view(run_id)["context"]["security"]
+    assert security["last_scan"]["passed"] and security["baseline"]["counts"]["critical"] == 0
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
     engine.advance(agent, run_id, "pull_request")
     release = engine.store.pending_approval(run_id)
@@ -174,6 +189,7 @@ def test_release_gate_needs_release_permission(engine, people):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
@@ -236,6 +252,7 @@ def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, REVIEW_OK, [])
     engine.advance(agent, run_id, "review")
@@ -246,7 +263,8 @@ def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
     run = engine.store.get_run(run_id)
     assert run["current_stage"] == "spec"
     assert current(run["data"], "checks") is None and current(run["data"], "review") is None
-    assert all(e["status"] == "superseded" for kind in ("spec", "plan", "checks", "review") for e in run["data"][kind])
+    assert all(e["status"] == "superseded" for kind in ("spec", "plan", "checks", "security", "review")
+               for e in run["data"][kind])
     assert run["data"]["pull_request"]["number"] == 7
     assert "Also show pending requests" in engine.guidance(run)
 
@@ -258,9 +276,149 @@ def test_failed_review_sends_back_to_build(engine, people):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
     engine.advance(agent, run_id, "quality")
     result = engine.submit_review(agent, run_id, {**REVIEW_OK, "acceptance_criteria_tested": False}, ["AC-2 untested"])
     assert result["current_stage"] == "build"
+
+
+def test_review_ui_evidence(engine, people):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id)
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
+    agent = people["asha_agent"]
+    engine.advance(agent, run_id, "build")
+    engine.record_checks(agent, run_id, "def5678", {**PASS, "config_changes": ["tsconfig.json"]})
+    pass_security(engine, agent, run_id)
+    engine.advance(agent, run_id, "quality")
+    assert engine.agent_view(run_id)["context"]["checks"]["config_changes"] == ["tsconfig.json"]
+
+    with pytest.raises(HarnessError, match="unknown acceptance criteria"):
+        engine.submit_review(agent, run_id, REVIEW_OK, [], [{"ac_id": "AC-9", "method": "observed", "result": "pass"}])
+
+    result = engine.submit_review(agent, run_id, REVIEW_OK, [], [
+        {"ac_id": "AC-1", "method": "observed", "result": "pass", "note": "Balances shown"},
+        {"ac_id": "AC-2", "method": "observed", "result": "fail", "note": "No warning at zero"},
+    ])
+    assert result["passed"] is False and result["current_stage"] == "build"
+    review = engine.store.get_run(run_id)["data"]["review"][-1]
+    assert review["findings"] == ["AC-2: UI check failed (observed): No warning at zero"]
+    assert [e["method"] for e in review["ui_evidence"]] == ["observed", "observed"]
+
+
+def test_check_events_are_recorded(engine, people):
+    run_id = start(engine, people)
+    agent = people["asha_agent"]
+    engine.record_check_event(agent, run_id, "check_step", {"name": "lint", "status": "passed"})
+    event = engine.store.find_events("check_step", run_id)[-1]
+    assert event["payload"] == {"name": "lint", "status": "passed"} and event["actor"] == agent.actor
+
+
+def to_quality(engine, people):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id)
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
+    engine.advance(people["asha_agent"], run_id, "build")
+    return run_id
+
+
+def test_security_scan_gates_quality_on_new_critical_and_high(engine, people):
+    run_id = to_quality(engine, people)
+    agent = people["asha_agent"]
+    old = finding("critical", "CVE-2020-1111", "minimist")
+    with pytest.raises(HarnessError, match="base commit"):
+        engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, [])
+    with pytest.raises(HarnessError, match="must scan the base commit"):
+        engine.submit_security_scan(agent, run_id, "baseline", "def5678", SCANS, [])
+    engine.submit_security_scan(agent, run_id, "baseline", "abc1234", SCANS, [old])
+    with pytest.raises(HarnessError, match="until they pass"):
+        engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, [])
+
+    engine.record_checks(agent, run_id, "def5678aaaa", PASS)
+    with pytest.raises(HarnessError, match="checks passed on"):
+        engine.submit_security_scan(agent, run_id, "change", "0123456", SCANS, [])
+    with pytest.raises(HarnessError, match="Missing: code"):
+        engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS[:1], [])
+
+    # Pre-existing critical and a new medium pass; a new high fails and the run stays in quality.
+    medium = finding("medium", "CVE-2026-0002", "qs")
+    result = engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, [old, medium])
+    assert result["passed"] and result["new_counts"] == {"critical": 0, "high": 0, "medium": 1}
+    assert security_passed(engine.store.get_run(run_id)["data"])
+    sast = finding("high", "js/sql-injection", "", scan="code", file="src/db.js", line=12)
+    result = engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, [old, sast])
+    assert not result["passed"] and [f["id"] for f in result["blocking"]] == ["js/sql-injection"]
+    assert result["rounds_left"] == engine.pipeline.security.max_rounds - 1
+    run = engine.store.get_run(run_id)
+    assert run["current_stage"] == "quality"
+    with pytest.raises(HarnessError, match="security_passed"):
+        engine.advance(agent, run_id, "quality")
+
+    # A fix commit needs passing checks and a new scan; the old passing scan never counts for it.
+    engine.record_checks(agent, run_id, "fedcba9", PASS)
+    assert not security_passed(engine.store.get_run(run_id)["data"])
+    result = engine.submit_security_scan(agent, run_id, "change", "fedcba9", SCANS, [old])
+    assert result["passed"]
+    engine.advance(agent, run_id, "quality")
+    assert engine.store.get_run(run_id)["current_stage"] == "review"
+
+
+def test_security_rounds_escalate_and_scanner_errors_escalate(engine, people):
+    run_id = to_quality(engine, people)
+    agent = people["asha_agent"]
+    engine.record_checks(agent, run_id, "def5678", PASS)
+    engine.submit_security_scan(agent, run_id, "baseline", "abc1234", SCANS, [])
+    new_high = [finding()]
+    for _ in range(engine.pipeline.security.max_rounds):
+        assert not engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, new_high)["escalated"]
+    result = engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, new_high)
+    assert result["escalated"] and engine.store.get_run(run_id)["status"] == "escalated"
+
+    engine.resume(people["asha"], run_id)
+    assert engine.store.get_run(run_id)["data"]["security_failed_rounds"] == 0
+    broken = [SCANS[0], {"type": "code", "status": "failed", "error": "Opengrep download needs approval"}]
+    result = engine.submit_security_scan(agent, run_id, "change", "def5678", broken, [])
+    assert result["escalated"]
+    reason = engine.store.find_events("run_escalated", run_id)[-1]["payload"]["reason"]
+    assert "Opengrep download needs approval" in reason
+
+
+def test_failed_review_resets_security_rounds(engine, people):
+    run_id = to_quality(engine, people)
+    agent = people["asha_agent"]
+    engine.record_checks(agent, run_id, "def5678", PASS)
+    engine.submit_security_scan(agent, run_id, "baseline", "abc1234", SCANS, [])
+    engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, [finding()])
+    engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, [])
+    engine.advance(agent, run_id, "quality")
+    engine.submit_review(agent, run_id, {**REVIEW_OK, "security_ok": False}, ["src/a.js: XSS"])
+    data = engine.store.get_run(run_id)["data"]
+    assert data["security_failed_rounds"] == 0 and current(data, "security") is None
+    assert data["security_baseline"]["sha"] == "abc1234"
+
+
+def test_security_rounds_are_timed(engine, people):
+    run_id = to_quality(engine, people)
+    agent = people["asha_agent"]
+    timed = [{**SCANS[0], "duration_s": 12.5}, {**SCANS[1], "duration_s": 30.0}]
+    engine.record_checks(agent, run_id, "def5678", PASS)
+    engine.submit_security_scan(agent, run_id, "baseline", "abc1234", timed, [])
+    assert engine.store.get_run(run_id)["data"]["security_baseline"]["scan_durations"] == {"open_source": 12.5, "code": 30.0}
+    first = engine.submit_security_scan(agent, run_id, "change", "def5678", timed, [finding()])
+    assert first["timing"]["round"] == "first" and first["timing"]["scan_s"] >= 0
+
+    # Fix round: fix pushed, one failed and one passing check attempt, then the rescan.
+    engine.record_check_event(agent, run_id, "checks_started", {"attempt": 2})
+    engine.record_checks(agent, run_id, "fedcba9", FAIL)
+    engine.record_check_event(agent, run_id, "checks_started", {"attempt": 3})
+    engine.record_checks(agent, run_id, "fedcba9", PASS)
+    result = engine.submit_security_scan(agent, run_id, "change", "fedcba9", timed, [])
+    timing = result["timing"]
+    assert timing["round"] == "fix" and timing["check_attempts"] == 2
+    assert {"fix_s", "checks_s", "rescan_s", "total_s"} <= set(timing)
+    assert timing["total_s"] >= timing["fix_s"] + timing["checks_s"] + timing["rescan_s"] - 0.3
+    entry = current(engine.store.get_run(run_id)["data"], "security")
+    assert entry["timing"] == timing and entry["scan_durations"] == {"open_source": 12.5, "code": 30.0}
 
 
 def test_scope_questions_then_assumptions(engine, people):
@@ -347,6 +505,7 @@ def test_agent_view_stage_context_reads_the_active_checks_version(engine, people
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "build")
     engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
     engine.advance(agent, run_id, "quality")
 
     for stage_id in ("review", "pull_request"):
