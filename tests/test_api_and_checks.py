@@ -23,7 +23,7 @@ from harness.metrics import METRICS, Metrics
 from harness.notify import Notifier
 from harness.pipeline import CheckRules, SecurityRules
 from harness.policy import mask_secrets
-from harness.repo import detect_profile, sync_workspace
+from harness.repo import detect_profile, list_branches, sync_workspace
 from harness.store import Store
 
 MCP_HEADERS = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
@@ -470,3 +470,37 @@ def test_checks_run_on_pushed_commit(tmp_path: Path):
     _git(dest, "fetch", "-q", "origin", "other")
     with pytest.raises(Exception, match="not on branch"):
         sync_workspace(str(origin), dest, "buildroom/br-1-x", None, other_sha)
+
+
+def test_list_branches_reads_remote_without_cloning(tmp_path: Path):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    _git(origin, "config", "user.email", "t@example.com")
+    _git(origin, "config", "user.name", "t")
+    (origin / "a.txt").write_text("a\n")
+    _git(origin, "add", ".")
+    _git(origin, "commit", "-qm", "init")
+    _git(origin, "branch", "feature/x")
+    _git(origin, "branch", "develop")
+    assert list_branches(str(origin), None) == {"default": "main", "branches": ["main", "develop", "feature/x"]}
+
+
+def test_branches_endpoint_checks_url_host_permission_and_caches(client, settings, seed_member, monkeypatch):
+    calls = []
+    monkeypatch.setattr("harness.api.list_branches",
+                        lambda url, token: calls.append(url) or {"default": "main", "branches": ["main"]})
+    asha = {"Authorization": "Bearer brh_asha"}
+    ok = client.get("/api/repos/branches", params={"url": "https://github.com/org/repo.git"}, headers=asha)
+    assert ok.json() == {"default": "main", "branches": ["main"]}
+    client.get("/api/repos/branches", params={"url": "https://github.com/org/repo"}, headers=asha)
+    assert calls == ["https://github.com/org/repo"]
+    assert client.get("/api/repos/branches", params={"url": "file:///etc"}, headers=asha).status_code == 400
+    other = client.get("/api/repos/branches", params={"url": "https://evil.example.com/org/repo"}, headers=asha)
+    assert other.status_code == 400 and "not allowed" in other.json()["error"]
+    store = Store(settings.db_path)
+    seed_member(store, "vik", "viewer")
+    store.close()
+    viewer = client.get("/api/repos/branches", params={"url": "https://github.com/org/repo"},
+                        headers={"Authorization": "Bearer brh_vik"})
+    assert viewer.status_code == 403

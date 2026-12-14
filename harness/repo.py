@@ -56,6 +56,31 @@ def validate_repo_url(url: str) -> str:
     raise HarnessError("repo_url must be an https:// Git URL (or a local path for testing).")
 
 
+MAX_BRANCHES = 500
+
+
+def list_branches(repo_url: str, token: str | None) -> dict[str, Any]:
+    """Branch names of a remote repo (no clone), default branch first."""
+    try:
+        out = _git(["ls-remote", "--symref", repo_url, "HEAD", "refs/heads/*"], None, token, timeout=20)
+    except HarnessError as e:
+        raise HarnessError("Repository not found, or the server has no access to it.") from e
+    default, names = None, set()
+    for line in out.splitlines():
+        if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD"):
+            default = line[len("ref: refs/heads/"):-len("\tHEAD")]
+            continue
+        ref = line.split("\t", 1)[-1]
+        name = ref[len("refs/heads/"):] if ref.startswith("refs/heads/") else ""
+        if SAFE_BRANCH.match(name) and not name.startswith("-"):
+            names.add(name)
+    branches = sorted(names, key=str.lower)
+    if default in names:
+        branches.remove(default)
+        branches.insert(0, default)
+    return {"default": default if default in names else None, "branches": branches[:MAX_BRANCHES]}
+
+
 def sync_workspace(repo_url: str, dest: Path, ref: str, token: str | None, sha: str | None = None) -> str:
     """Clone (first time) and check out `sha` (or the tip of branch `ref`). Returns the checked-out sha."""
     if not SAFE_BRANCH.match(ref) or ref.startswith("-"):

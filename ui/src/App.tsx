@@ -1,6 +1,6 @@
 import { Button, ContentContainer, ContentContainerHeader, ContentContainerSection, EverestProvider, HighlightedIcon, Icon, IconButton, TextField } from "@ceridianhcm/components";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState, type ComponentProps, type FormEvent } from "react";
 import { HashRouter, Link, NavLink, Route, Routes, useLocation } from "react-router-dom";
 import { api, session, SIGNED_OUT } from "./api";
 import { BuildDetail } from "./BuildDetail";
@@ -12,7 +12,24 @@ const queryClient = new QueryClient({
   defaultOptions: { queries: { refetchOnWindowFocus: true, retry: 1, staleTime: 5_000 } },
 });
 
-const MIN_PASSWORD = 12;
+const MIN_PASSWORD = 8;
+
+// Everest TextField has no show/hide option, so an Everest IconButton sits over the right end of the input.
+function PasswordField({ id, label, value, onChange, autocomplete, helpText, status }: {
+  id: string; label: string; value: string; onChange: (value: string) => void;
+  autocomplete: ComponentProps<typeof TextField>["autocomplete"]; helpText?: string; status: "default" | "error";
+}) {
+  const [shown, setShown] = useState(false);
+  return (
+    <div className="br-password">
+      <TextField id={id} type={shown ? "text" : "password"} label={label} required autocomplete={autocomplete}
+        value={value} onChange={onChange} helpText={helpText} status={status} />
+      <IconButton id={`${id}-toggle`} type="button" className="br-password__toggle" iconName={shown ? "view" : "viewOff"}
+        variant="tertiaryNeutral" size="small" ariaLabel={shown ? "Hide password" : "Show password"} ariaPressed={shown}
+        onClick={() => setShown(!shown)} />
+    </div>
+  );
+}
 
 function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
   const [mode, setMode] = useState<"signin" | "signup">("signin");
@@ -91,7 +108,7 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
           <ContentContainerSection id="signin-body">
             <ContentContainerHeader
               id="signin-header"
-              title={signup ? "Create Your Collaborative DevSpace Account" : "Sign In to Collaborative DevSpace"}
+              title={signup ? "Create Your CollabDevSpace Account" : "Sign In to CollabDevSpace"}
               subtitle="Dayforce agentic feature builds"
               media={<HighlightedIcon id="signin-icon" iconName="people" fill="blue" size="md" />}
               mediaAlignment="top"
@@ -106,11 +123,9 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                 onChange={setEmail}
                 status={error ? "error" : "default"}
               />
-              <TextField
+              <PasswordField
                 id="signin-password"
-                type="password"
                 label="Password"
-                required
                 autocomplete={signup ? "new-password" : "current-password"}
                 value={password}
                 onChange={setPassword}
@@ -118,11 +133,9 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                 status={error ? "error" : "default"}
               />
               {signup && (
-                <TextField
+                <PasswordField
                   id="signup-confirm"
-                  type="password"
                   label="Confirm password"
-                  required
                   autocomplete="new-password"
                   value={confirm}
                   onChange={setConfirm}
@@ -140,7 +153,7 @@ function SignIn({ onSignedIn }: { onSignedIn: () => void }) {
                 fullWidth
               />
               <p className="br-signin__switch evrBodyText2">
-                {signup ? "Already have an account?" : "New to Collaborative DevSpace?"}
+                {signup ? "Already have an account?" : "New to CollabDevSpace?"}
                 <Button
                   id="signin-switch"
                   variant="tertiary"
@@ -199,7 +212,7 @@ function Shell() {
           <IconButton id="nav-toggle" iconName="menu" variant="tertiaryNeutral" size="large"
             ariaLabel={navOpen ? "Hide navigation" : "Show navigation"} ariaExpanded={navOpen} ariaControls="app-nav"
             onClick={() => setNavOpen(!navOpen)} />
-          <Link className="br-brand" to="/" aria-label="Collaborative DevSpace home">
+          <Link className="br-brand" to="/" aria-label="CollabDevSpace home">
             <HighlightedIcon id="brand-icon" iconName="people" fill="blue" size="sm" />
             <span className="evrHeading3">CollabDevSpace</span>
           </Link>
@@ -209,7 +222,7 @@ function Shell() {
         </div>
       </header>
       <div className={`br-shell${navOpen ? "" : " br-shell--nav-hidden"}`}>
-        <aside id="app-nav" className="br-nav-rail" aria-label="Collaborative DevSpace" hidden={!navOpen}>
+        <aside id="app-nav" className="br-nav-rail" aria-label="CollabDevSpace" hidden={!navOpen}>
           <nav className="br-nav" aria-label="Main navigation">
             <NavLink end to="/" className={({ isActive }) => `br-nav__item${isActive ? " is-active" : ""}`}>
               <Icon name="home" size="md" />Build Space

@@ -5,8 +5,9 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Fragment, useState, type ReactNode } from "react";
 import { api, artifactUrl, attachmentUrl } from "./api";
 import {
-  Badge, ExternalLink, FileRow, formatDate, formatDuration, formatSize, InlineAlert, plural, sentenceCase, titleCase, type Tone,
+  Badge, checkName, ExternalLink, FileRow, formatDate, formatDuration, formatSize, InlineAlert, plural, sentenceCase, titleCase, type Tone,
 } from "./components";
+import { actorLabel, agentLabel } from "./events";
 import { REPORTS, ReportRow } from "./Report";
 import type { Me, RepoInput, RunEvent, RunView, SeverityCounts, StageView, VersionedEntry } from "./types";
 
@@ -356,7 +357,7 @@ function BuildPanel({ view }: { view: RunView }) {
   return (
     <div className="br-box-grid">
       <Box title="Builder notes" wide>
-        {notes.length ? <ul className="br-notes">{notes.map((e) => <li key={e.id}><span>{String(e.payload.message ?? e.payload.summary ?? "Stage completed")}</span><small className="evrCaptionText">{formatDate(e.created_at)} · {e.actor}</small></li>)}</ul> : <Muted>No notes from the builder yet.</Muted>}
+        {notes.length ? <ul className="br-notes">{notes.map((e) => <li key={e.id}><span>{String(e.payload.message ?? e.payload.summary ?? "Stage completed")}</span><small className="evrCaptionText">{formatDate(e.created_at)} · {actorLabel(e, view)}</small></li>)}</ul> : <Muted>No notes from the builder yet.</Muted>}
       </Box>
       <FeedbackBox view={view} stage="build" />
       <Box title={`Changed files (${files.length})`}>
@@ -406,9 +407,9 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
                 <thead><tr><th>Check</th><th>Policy</th><th className="br-col-inset">Result</th><th>Command</th><th>Time</th><th className="br-col-inset">Log</th></tr></thead>
                 <tbody>{results.map((r) => (
                   <tr key={r.name}>
-                    <td>{r.name}</td>
-                    <td>{r.policy ?? "—"}</td>
-                    <td><Badge tone={r.status === "passed" ? "success" : r.status === "skipped" ? "neutral" : "error"} label={`${sentenceCase(sentenceCase(r.status))}${r.exit_code != null && r.status !== "passed" ? ` (${r.exit_code})` : ""}${r.reason ? ` · ${r.reason}` : ""}`} /></td>
+                    <td>{checkName(r.name)}</td>
+                    <td>{r.policy ? sentenceCase(r.policy) : "—"}</td>
+                    <td><Badge tone={r.status === "passed" ? "success" : r.status === "skipped" ? "neutral" : "error"} label={`${sentenceCase(sentenceCase(r.status))}${r.exit_code != null && r.status !== "passed" ? ` (${r.exit_code})` : ""}${r.reason ? ` · ${sentenceCase(r.reason)}` : ""}`} /></td>
                     <td>{r.command ? <code>{r.command}</code> : "—"}</td>
                     <td className="br-nowrap">{r.duration_s != null ? `${r.duration_s.toFixed(1)}s` : "—"}</td>
                     <td>{r.log_ref ? <Button id={`log-${r.name}`} size="small" variant="tertiary" startIcon="view" label="View" onClick={() => onPreview(r.log_ref!, artifactUrl(view.run.id, r.log_ref!))} /> : "—"}</td>
@@ -419,7 +420,7 @@ function QualityPanel({ view, onPreview }: { view: RunView; onPreview: Preview }
           </Box>
           {(selected.config_changes?.length ?? 0) > 0 && (
             <Box title={`Quality config changed (${selected.config_changes!.length})`} wide>
-              <ul className="br-plain-list">{selected.config_changes!.map((p) => <li key={p}><Badge tone="warning" label="review" /> <code>{p}</code></li>)}</ul>
+              <ul className="br-plain-list">{selected.config_changes!.map((p) => <li key={p}><Badge tone="warning" label="Review" /> <code>{p}</code></li>)}</ul>
             </Box>
           )}
           {selected.artifact_refs?.length > 0 && (
@@ -462,7 +463,7 @@ function SecurityBox({ view, onPreview }: { view: RunView; onPreview: Preview })
             <thead><tr><th>Severity</th><th>Scan</th><th>Id</th><th>Where</th><th>Fix</th></tr></thead>
             <tbody>{scan.blocking.map((f, i) => (
               <tr key={i}>
-                <td><Badge tone="error" label={f.severity} /></td>
+                <td><Badge tone="error" label={sentenceCase(f.severity)} /></td>
                 <td>{f.scan === "open_source" ? "Dependency" : "SAST"}</td>
                 <td>{f.id}</td>
                 <td><code>{f.package ? `${f.package}@${f.version ?? ""}` : `${f.file ?? ""}${f.line != null ? `:${f.line}` : ""}`}</code></td>
@@ -480,9 +481,9 @@ function SecurityBox({ view, onPreview }: { view: RunView; onPreview: Preview })
             const t = r.timing;
             return (
               <tr key={r.id}>
-                <td>{i + 1}{t ? ` (${t.round})` : ""}</td>
+                <td>{i + 1}{t ? ` (${t.round === "first" ? "First scan" : "Fix"})` : ""}</td>
                 <td><code>{r.sha.slice(0, 10)}</code></td>
-                <td><Badge tone={r.passed ? "success" : "error"} label={r.passed ? "passed" : "failed"} /></td>
+                <td><Badge tone={r.passed ? "success" : "error"} label={r.passed ? "Passed" : "Failed"} /></td>
                 <td className="br-nowrap">{seconds(t?.fix_s)}</td>
                 <td className="br-nowrap">{seconds(t?.checks_s)}{t?.check_attempts ? ` (${t.check_attempts}×)` : ""}</td>
                 <td className="br-nowrap">{seconds(t?.rescan_s ?? t?.scan_s)}</td>
@@ -518,7 +519,7 @@ function ReviewPanel({ view }: { view: RunView }) {
                   <tr key={i}>
                     <td>{e.ac_id}</td>
                     <td>{e.method === "observed" ? "Observed (browser)" : "Read from code"}</td>
-                    <td><Badge tone={e.result === "pass" ? "success" : "error"} label={e.result} /></td>
+                    <td><Badge tone={e.result === "pass" ? "success" : "error"} label={sentenceCase(e.result)} /></td>
                     <td>{e.note || "—"}</td>
                   </tr>
                 ))}</tbody>
@@ -669,17 +670,32 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
 
 // -------------------------------------------------------------- stage frame
 
-function StageLog({ events }: { events: RunEvent[] }) {
+function StageLog({ events, view }: { events: RunEvent[]; view: RunView }) {
   if (!events.length) return null;
   return (
     <details className="br-stage__log">
       <summary className="evrBodyText2">Stage record ({plural(events.length, "event")})</summary>
       <ol>
         {events.map((e) => (
-          <li key={e.id} className="evrBodyText2">{sentenceCase(e.type)} <span className="evrCaptionText">{formatDate(e.created_at)} · {e.actor}</span></li>
+          <li key={e.id} className="evrBodyText2">{sentenceCase(e.type)} <span className="evrCaptionText">{formatDate(e.created_at)} · {actorLabel(e, view)}</span></li>
         ))}
       </ol>
     </details>
+  );
+}
+
+// Plain-language progress for people; the agents' technical next_step still comes from the harness over MCP.
+function NowNext({ view, stage }: { view: RunView; stage: StageView }) {
+  const next = view.stages[view.stages.findIndex((s) => s.id === stage.id) + 1];
+  const doing = view.run.status === "escalated" ? "paused, needs help"
+    : view.run.status === "paused" ? "paused by the build owner"
+    : view.run.status === "triage" ? "routing the team's feedback"
+    : stage.gate ? "waiting for the build owner's approval"
+    : stage.agent ? `${agentLabel(stage.agent).toLowerCase()} is working on it` : "in progress";
+  return (
+    <InlineAlert tone="info">
+      <strong>Now:</strong> {titleCase(stage.title)}, {doing}.{next && <> <strong>Next:</strong> {titleCase(next.title)}.</>}
+    </InlineAlert>
   );
 }
 
@@ -707,17 +723,15 @@ export function StagePanel({ view, stage, me, onPreview }: { view: RunView; stag
       <ContentContainerHeader
         id={`stage-header-${stage.id}`}
         title={titleCase(meta.heading)}
-        subtitle={`${titleCase(stage.title)}${stage.agent ? ` · ${stage.agent}` : ""}${duration != null ? ` · ${formatDuration(duration)}` : ""}`}
+        subtitle={`${titleCase(stage.title)}${stage.agent ? ` · ${agentLabel(stage.agent)}` : ""}${duration != null ? ` · ${formatDuration(duration)}` : ""}`}
         media={<HighlightedIcon id={`stage-icon-${stage.id}`} iconName={meta.icon} fill={state.tone === "success" ? "green" : state.tone === "warning" ? "yellow" : state.tone === "error" ? "red" : "blue"} size="md" />}
         mediaAlignment="top"
         actions={<Badge tone={state.tone} label={state.label} />}
       />
       <Divider variant="lowEmp" className="br-divider" />
-      {stage.state === "current" && view.run.status !== "completed" && view.run.status !== "cancelled" && (
-        <InlineAlert tone="info"><strong>Next:</strong> {view.next_step}</InlineAlert>
-      )}
+      {stage.state === "current" && view.run.status !== "completed" && view.run.status !== "cancelled" && <NowNext view={view} stage={stage} />}
       {body}
-      <StageLog events={events} />
+      <StageLog events={events} view={view} />
     </section>
   );
 }

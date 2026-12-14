@@ -1,14 +1,14 @@
 import {
-  Button, ContentContainer, ContentContainerHeader, ContentContainerSection, Divider, HighlightedIcon, IconButton,
-  Omnibar, SearchField, SimpleFilterControlGroup, SimpleFilterToggle, Tab, TabGroup, Tag, TextArea, TextField,
+  Button, ContentContainer, ContentContainerHeader, ContentContainerSection, Divider, HighlightedIcon, Icon, IconButton, Label,
+  Omnibar, Popover, PopoverBody, PopoverHeader, SearchField, SimpleFilterControlGroup, SimpleFilterToggle, Spinner, Tab, TabGroup, Tag, TextArea, TextField,
 } from "@ceridianhcm/components";
 import { useMutation, useQuery } from "@tanstack/react-query";
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "./api";
-import { Badge, Empty, ExternalLink, formatSize, InlineAlert, PageState, plural, StatusBadge, TeamsLink, timeAgo, titleCase, upperFirst } from "./components";
-import { useMe, usePipeline, useSettings } from "./hooks";
-import type { LinkInput, RepoInput, RunStatus } from "./types";
+import { Badge, Empty, ExternalLink, formatSize, InlineAlert, PageState, plural, sentenceCase, StatusBadge, TeamsLink, timeAgo, titleCase, upperFirst } from "./components";
+import { useDebounced, useMe, usePipeline, useSettings } from "./hooks";
+import type { LinkInput, RepoBranches, RepoInput, RunStatus } from "./types";
 
 const ACCEPT = ".md,.txt,.json,.csv,.yaml,.yml,.log,.feature,.pdf,.docx,.xlsx,.png,.jpg,.jpeg";
 const MAX_FILES = 10;
@@ -34,6 +34,97 @@ function PageOmnibar() {
   );
 }
 
+const REPO_URL = /^https:\/\/[^\s/]+\/[^\s]+$/;
+
+// Lists the repository's branches once its URL looks complete; falls back to typing if the server cannot reach it.
+function BranchField({ id, label, repoUrl, value, onChange, disabled }: {
+  id: string; label: string; repoUrl: string; value: string; onChange: (branch: string) => void; disabled?: boolean;
+}) {
+  const url = useDebounced(repoUrl.trim().replace(/\.git$/, ""), 500);
+  const ready = REPO_URL.test(url) && !disabled;
+  const branches = useQuery({
+    queryKey: ["branches", url], queryFn: () => api.branches(url), enabled: ready, staleTime: 60_000, retry: false,
+  });
+
+  useEffect(() => {
+    const data = branches.data;
+    if (data && !data.branches.includes(value)) onChange(data.default ?? data.branches[0] ?? "main");
+  }, [branches.data]);
+  useEffect(() => {
+    if (branches.isError && !value) onChange("main");
+  }, [branches.isError]);
+
+  if (ready && branches.isError) {
+    return <TextField id={id} label={label} value={value} onChange={onChange}
+      helpText={`${(branches.error as Error).message} Type the branch name.`} />;
+  }
+  return <BranchPicker id={id} label={label} value={ready ? value : ""} data={branches.data}
+    loading={ready && branches.isFetching && !branches.data} disabled={!ready || !branches.data} onChange={onChange} />;
+}
+
+// GitHub-style branch switcher from Everest parts: field-like trigger, popover, search and list.
+function BranchPicker({ id, label, value, data, loading, disabled, onChange }: {
+  id: string; label: string; value: string; data?: RepoBranches; loading: boolean; disabled: boolean; onChange: (branch: string) => void;
+}) {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const names = data?.branches ?? [];
+  const shown = query ? names.filter((b) => b.toLowerCase().includes(query.toLowerCase())) : names;
+  const close = () => { setOpen(false); setQuery(""); };
+  const pick = (branch: string) => { onChange(branch); close(); trigger.current?.focus(); };
+  const move = (e: KeyboardEvent<HTMLElement>) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+    e.preventDefault();
+    const items = Array.from(list.current?.querySelectorAll<HTMLButtonElement>("button") ?? []);
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    items[e.key === "ArrowDown" ? Math.min(at + 1, items.length - 1) : Math.max(at - 1, 0)]?.focus();
+  };
+  return (
+    <div className="br-branch">
+      <Label variant="bodyText2" htmlFor={`${id}-trigger`}>{label}</Label>
+      <button ref={trigger} id={`${id}-trigger`} type="button" className="br-branch__trigger" aria-haspopup="dialog"
+        aria-expanded={open} aria-controls={`${id}-menu`} title={value || undefined} disabled={disabled} onClick={() => setOpen(!open)}>
+        {loading ? <Spinner id={`${id}-loading`} size="sm" ariaLabel="Loading branches" /> : <Icon name="branch" size="sm" />}
+        <span className={`br-branch__value evrBodyText1${value && !loading ? "" : " br-muted"}`}>
+          {loading ? "Loading branches…" : value || "Add the repository URL first"}
+        </span>
+        <Icon name="chevronDown" size="sm" />
+      </button>
+      <Popover id={`${id}-menu`} className="br-branch-menu" open={open} triggerRef={trigger} onClose={close} density="compact"
+        ariaLabelledBy={`${id}-menu-title`} anchorOrigin={{ vertical: "bottom", horizontal: "left" }}
+        transformOrigin={{ vertical: "top", horizontal: "left" }} offset={{ vertical: "0.25rem", horizontal: "0" }}>
+        <PopoverHeader id={`${id}-menu-header`} closeButtonAriaLabel="Close branch list" onCloseButtonClick={close}>
+          <h3 id={`${id}-menu-title`} className="evrBodyText2 evrDemiBold">Switch branches</h3>
+        </PopoverHeader>
+        <PopoverBody id={`${id}-menu-body`} className="br-branch-menu__body">
+          <label className="br-branch-menu__search">
+            <Icon name="search" size="sm" />
+            <input id={`${id}-search`} type="search" className="evrBodyText2" placeholder="Find a branch…" aria-label="Find a branch"
+              value={query} onChange={(e) => setQuery(e.target.value)} onKeyDown={move} autoFocus />
+          </label>
+          {shown.length === 0 ? (
+            <p className="br-branch-menu__state evrBodyText2 br-muted">No branches match “{query}”</p>
+          ) : (
+            <ul ref={list} className="br-branch-menu__list" role="listbox" aria-label={`${label} options`} onKeyDown={move}>
+              {shown.map((b) => (
+                <li key={b} role="presentation">
+                  <button type="button" role="option" aria-selected={b === value} className="br-branch-menu__item" onClick={() => pick(b)}>
+                    <span className="br-branch-menu__check" aria-hidden="true">{b === value && <Icon name="check" size="sm" />}</span>
+                    <span className="br-branch-menu__name evrBodyText2">{b}</span>
+                    {b === data?.default && <Tag id={`${id}-default`} label="Default" />}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </PopoverBody>
+      </Popover>
+    </div>
+  );
+}
+
 function Composer() {
   const navigate = useNavigate();
   const me = useMe();
@@ -48,7 +139,7 @@ function Composer() {
   const [links, setLinks] = useState<LinkInput[]>([]);
   const [files, setFiles] = useState<File[]>([]);
   const [attaching, setAttaching] = useState<Attaching>(null);
-  const [draft, setDraft] = useState({ url: "", branch: "main", key: "", title: "", refUrl: "", refBranch: "main" });
+  const [draft, setDraft] = useState({ url: "", branch: "", key: "", title: "", refUrl: "", refBranch: "" });
   const [notice, setNotice] = useState<string | null>(null);
   const [uploadErrors, setUploadErrors] = useState<{ runId: string; errors: string[] } | null>(null);
   const maxBytes = settings.data?.max_attachment_bytes ?? 5 * 1024 * 1024;
@@ -83,7 +174,7 @@ function Composer() {
     const branch = (role === "target" ? draft.branch : draft.refBranch).trim() || "main";
     // A new target replaces the old one: there is only one place to raise the pull request.
     setRepos(role === "target" ? [{ url, branch, role }, ...references] : [...repos, { url, branch, role }]);
-    setDraft(role === "target" ? { ...draft, url, branch } : { ...draft, refUrl: "", refBranch: "main" });
+    setDraft(role === "target" ? { ...draft, url, branch } : { ...draft, refUrl: "", refBranch: "" });
   }
 
   function addAttachment() {
@@ -97,7 +188,7 @@ function Composer() {
       if (!/^https:\/\/\S+$/.test(url)) return setNotice("Links must start with https://.");
       setLinks([...links, { url, title: draft.title.trim() }]);
     }
-    setDraft({ url: "", branch: "main", key: "", title: "", refUrl: "", refBranch: "main" });
+    setDraft({ url: "", branch: "", key: "", title: "", refUrl: "", refBranch: "" });
     setAttaching(null);
   }
 
@@ -121,7 +212,7 @@ function Composer() {
 
   const toggle = (kind: Attaching) => {
     setNotice(null);
-    if (kind === "repo") setDraft((d) => ({ ...d, url: target?.url ?? "", branch: target?.branch ?? "main" }));
+    if (kind === "repo") setDraft((d) => ({ ...d, url: target?.url ?? "", branch: target?.branch ?? "" }));
     else setDraft((d) => ({ ...d, url: "", title: "", key: "" }));
     setAttaching(attaching === kind ? null : kind);
   };
@@ -177,7 +268,8 @@ function Composer() {
                     {/* No native `required`: the form's Start build checks the saved target instead. */}
                     <div className="br-attach-form__grow"><TextField id="attach-target-url" label="Repository URL" value={draft.url} onChange={(v) => setDraft({ ...draft, url: v })}
                       helpText={target ? "Saved as the target. Edit and select Update to change it." : "https://github.com/org/repo"} /></div>
-                    <div className="br-attach-form__short"><TextField id="attach-target-branch" label="Base branch" value={draft.branch} onChange={(v) => setDraft({ ...draft, branch: v })} /></div>
+                    <div className="br-attach-form__short"><BranchField id="attach-target-branch" label="Base branch" repoUrl={draft.url} value={draft.branch}
+                      onChange={(v) => setDraft((d) => ({ ...d, branch: v }))} /></div>
                     <div className="br-attach-form__actions">
                       <Button id="attach-target-add" type="button" variant="secondary" size="medium" startIcon={target ? "refresh" : "add"} label={target ? "Update" : "Set target"} onClick={() => addRepo("target")} />
                     </div>
@@ -190,8 +282,8 @@ function Composer() {
                   <div className="br-repo-form__fields">
                     <div className="br-attach-form__grow"><TextField id="attach-ref-url" label="Repository URL" value={draft.refUrl} onChange={(v) => setDraft({ ...draft, refUrl: v })}
                       helpText="https://github.com/org/shared-library" disabled={references.length >= MAX_REFERENCES} /></div>
-                    <div className="br-attach-form__short"><TextField id="attach-ref-branch" label="Branch" value={draft.refBranch} onChange={(v) => setDraft({ ...draft, refBranch: v })}
-                      disabled={references.length >= MAX_REFERENCES} /></div>
+                    <div className="br-attach-form__short"><BranchField id="attach-ref-branch" label="Branch" repoUrl={draft.refUrl} value={draft.refBranch}
+                      onChange={(v) => setDraft((d) => ({ ...d, refBranch: v }))} disabled={references.length >= MAX_REFERENCES} /></div>
                     <div className="br-attach-form__actions">
                       <Button id="attach-ref-add" type="button" variant="secondary" size="medium" startIcon="add" label="Add reference" disabled={references.length >= MAX_REFERENCES} onClick={() => addRepo("reference")} />
                     </div>
@@ -224,7 +316,7 @@ function Composer() {
                 <Link className="evrHyperlink" to={`/builds/${uploadErrors.runId}`}>Open the build</Link>
               </InlineAlert>
             )}
-            {!canStart && me.data && <InlineAlert tone="info">Your role ({me.data.role}) can follow and discuss builds, but cannot start one.</InlineAlert>}
+            {!canStart && me.data && <InlineAlert tone="info">Your role ({sentenceCase(me.data.role)}) can follow and discuss builds, but cannot start one.</InlineAlert>}
           </div>
         </ContentContainerSection>
         <Divider variant="lowEmp" className="br-divider" />

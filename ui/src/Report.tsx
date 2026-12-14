@@ -100,7 +100,7 @@ async function downloadPdf(report: Report, runId: string, markdown: string) {
     pageSize: "A4",
     pageMargins: [40, 64, 40, 48],
     info: { title: `${report.title} · ${runId}` },
-    header: { columns: [{ text: "Collaborative DevSpace", bold: true }, { text: report.title, alignment: "right" }], margin: [40, 24, 40, 0], fontSize: 9, color: muted },
+    header: { columns: [{ text: "CollabDevSpace", bold: true }, { text: report.title, alignment: "right" }], margin: [40, 24, 40, 0], fontSize: 9, color: muted },
     footer: (page, pages) => ({
       columns: [{ text: `${runId} · Generated ${formatDate(new Date().toISOString())}` }, { text: `Page ${page} of ${pages}`, alignment: "right" }],
       margin: [40, 16, 40, 0], fontSize: 8, color: muted,

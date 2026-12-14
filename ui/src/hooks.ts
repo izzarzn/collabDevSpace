@@ -9,6 +9,16 @@ export const useMe = () => useQuery({ queryKey: ["me"], queryFn: api.me, staleTi
 export const useSettings = () => useQuery({ queryKey: ["settings"], queryFn: api.settings, staleTime: Infinity });
 export const usePipeline = () => useQuery({ queryKey: ["pipeline"], queryFn: api.pipeline, staleTime: Infinity });
 
+/** The value once it has stopped changing for `ms`, e.g. a URL while the user types it. */
+export function useDebounced<T>(value: T, ms: number): T {
+  const [settled, setSettled] = useState(value);
+  useEffect(() => {
+    const timer = setTimeout(() => setSettled(value), ms);
+    return () => clearTimeout(timer);
+  }, [value, ms]);
+  return settled;
+}
+
 /** Follows the global event stream and refreshes builds when anything changes. Returns whether it is connected. */
 export function useLiveEvents(): boolean {
   const client = useQueryClient();

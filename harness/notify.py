@@ -44,7 +44,7 @@ class Notifier:
                         {"type": "TextBlock", "text": title, "weight": "Bolder", "size": "Medium", "wrap": True},
                         {"type": "TextBlock", "text": text, "wrap": True},
                     ],
-                    "actions": [{"type": "Action.OpenUrl", "title": "Open in Build Room", "url": link}],
+                    "actions": [{"type": "Action.OpenUrl", "title": "Open in CollabDevSpace", "url": link}],
                 },
             }],
         }
