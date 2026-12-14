@@ -25,7 +25,7 @@ from .policy import HarnessError, Member, mask_secrets
 from .repo import SAFE_SHA, detect_profile, sync_workspace, validate_repo_url
 from .run_store import RunStore
 from .scope import AcceptanceCriterion, Analysis, Question, Task
-from .workflow import Engine, versions
+from .workflow import ACTIVE, WAITING, Engine, versions
 
 log = logging.getLogger("buildroom.mcp")
 
@@ -185,14 +185,47 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
         with policy(member, run_id, "get_run"):
             return tracked(run_id, engine.agent_view(run_id, detail))
 
+    def run_summary(run: dict[str, Any]) -> dict[str, Any]:
+        return {k: run[k] for k in ("id", "title", "owner", "status", "current_stage", "branch", "updated_at")}
+
     @mcp.tool()
     def list_runs(ctx: Context, only_mine: bool = True) -> list[dict[str, Any]]:
         """List builds (to find one to resume after a restart)."""
         member = _member(ctx)
-        return [
-            {k: r[k] for k in ("id", "title", "owner", "status", "current_stage", "branch", "updated_at")}
-            for r in engine.store.list_runs() if not only_mine or r["owner"] == member.name
-        ]
+        return [run_summary(r) for r in engine.store.list_runs(owner=member.name if only_mine else None)]
+
+    @mcp.tool()
+    async def wait_for_work(ctx: Context, timeout_seconds: int = 45,
+                            skip_run_ids: list[str] | None = None) -> dict[str, Any]:
+        """Watch mode: wait until one of your builds needs an agent (status active) and return the oldest one.
+        Runs waiting for approval, escalated, completed or terminated (cancelled) are not returned; waiting and
+        escalated runs come back once a human approves, rejects or resumes them. skip_run_ids: active runs to leave
+        alone for now. Runs whose scope questions are still unanswered are listed in waiting_answers and come
+        back once the answers are recorded (for example on the dashboard). When run is null, call it again."""
+        member = _member(ctx)
+        skip = set((skip_run_ids or [])[:100])
+        deadline = anyio.current_time() + max(1, min(timeout_seconds, 55))
+
+        def needs_answers(r: dict[str, Any]) -> bool:
+            return r["current_stage"] == "scope" and bool(r["data"].get("scope", {}).get("open_questions"))
+
+        while True:
+            runs = engine.store.owner_runs_in_status(member.name, (ACTIVE, WAITING))
+            ready = [r for r in runs if r["status"] == ACTIVE and r["id"] not in skip and not needs_answers(r)]
+            remaining = deadline - anyio.current_time()
+            if ready or remaining <= 0:
+                break
+            await anyio.sleep(min(2, remaining))
+        waiting = [r["id"] for r in runs if r["status"] == WAITING]
+        answers = [r["id"] for r in runs if r["status"] == ACTIVE and needs_answers(r)]
+        if not ready:
+            return {"run": None, "queued": 0, "waiting_approval": waiting, "waiting_answers": answers,
+                    "next_step": "No build needs an agent right now. Call wait_for_work again."}
+        run = ready[0]
+        return {"run": run_summary(run), "queued": len(ready) - 1, "waiting_approval": waiting,
+                "waiting_answers": answers,
+                "next_step": f"Call get_run for {run['id']} and drive it with the main loop until it waits for "
+                             "approval, escalates or completes, then call wait_for_work again."}
 
     @mcp.tool()
     async def scan_repo(run_id: str, ctx: Context) -> dict[str, Any]:

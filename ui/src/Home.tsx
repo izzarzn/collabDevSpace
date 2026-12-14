@@ -251,7 +251,9 @@ const STATUS_TABS: { id: "all" | RunStatus; label: string }[] = [
   { id: "active", label: "In progress" },
   { id: "waiting_approval", label: "Waiting for approval" },
   { id: "escalated", label: "Needs help" },
+  { id: "paused", label: "Paused" },
   { id: "completed", label: "Completed" },
+  { id: "cancelled", label: "Terminated" },
 ];
 
 function BuildHistory() {

@@ -165,11 +165,11 @@ export function Discussion({ view, me }: { view: RunView; me: Me }) {
           )}
           <TextArea id="discussion-text" label={postKind === "suggestion" ? "Your suggestion" : "Your comment"} value={text} onChange={setText} charLimit={2000}
             helpText={postKind === "suggestion" ? "Suggest a change to the plan. The owner can approve it to replan." : "Share a thought with the team."} />
-          {postKind === "suggestion" && run.status === "completed" && <InlineAlert tone="info">This build is finished. Start a new build for further changes.</InlineAlert>}
+          {postKind === "suggestion" && (run.status === "completed" || run.status === "cancelled") && <InlineAlert tone="info">This build is finished. Start a new build for further changes.</InlineAlert>}
           {post.isError && <InlineAlert tone="error" onDismiss={() => post.reset()}>{(post.error as Error).message}</InlineAlert>}
           <div className="br-inline-actions br-inline-actions--end">
             <Button id="discussion-send" type="submit" size="small" variant="primary" startIcon="send" label={postKind === "suggestion" ? "Suggest" : "Post"}
-              disabled={!text.trim() || post.isPending || (postKind === "suggestion" && run.status === "completed")} />
+              disabled={!text.trim() || post.isPending || (postKind === "suggestion" && (run.status === "completed" || run.status === "cancelled"))} />
           </div>
         </form>
       )}

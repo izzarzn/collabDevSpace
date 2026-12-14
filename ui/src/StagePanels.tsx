@@ -46,6 +46,8 @@ export function stageState(view: RunView, stage: StageView): StageState {
     case "completed": return { label: "Passed", tone: "success" };
     case "waiting_approval": return { label: "Waiting", tone: "warning" };
     case "escalated": return { label: "Needs help", tone: "error" };
+    case "paused": return { label: "Paused", tone: "neutral" };
+    case "cancelled": return { label: "Terminated", tone: "neutral" };
     default: return { label: "In progress", tone: "info" };
   }
 }
@@ -189,8 +191,20 @@ function RepoScanPanel({ view }: { view: RunView }) {
 }
 
 function ScopePanel({ view }: { view: RunView }) {
+  const client = useQueryClient();
   const s = view.run.data.scope;
+  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const submit = useMutation({
+    mutationFn: () => api.submitClarifications(view.run.id,
+      (s?.open_questions ?? []).map((q) => ({ question_id: q.id, answer: answers[q.id] })).filter((a) => !!a.answer)),
+    onSuccess: () => {
+      setAnswers({});
+      void client.invalidateQueries({ queryKey: ["run", view.run.id] });
+    },
+  });
   if (!s) return <Muted>The scoper has not assessed the idea yet.</Muted>;
+  const questions = s.open_questions ?? [];
+  const complete = questions.length > 0 && questions.every((q) => !!answers[q.id]);
   return (
     <div className="br-box-grid">
       <Box title="Decision">
@@ -200,8 +214,32 @@ function ScopePanel({ view }: { view: RunView }) {
         </div>
       </Box>
       <Box title="7-point checklist"><CheckList items={s.checklist} /></Box>
-      <Box title="Open questions">
-        {s.open_questions?.length ? <ul>{s.open_questions.map((q) => <li key={q.id}><code>{q.id}</code> {q.text ?? q.question}</li>)}</ul> : <Muted />}
+      <Box title="Open questions" wide>
+        {questions.length ? (
+          <div>
+            {questions.map((q, index) => (
+              <fieldset key={q.id} className="br-scope-question">
+                <legend><strong>{index + 1}. {q.text ?? q.question}</strong></legend>
+                {(q.options ?? []).map((option) => (
+                  <label key={option} className="br-scope-option">
+                    <input
+                      type="radio"
+                      name={q.id}
+                      value={option}
+                      checked={answers[q.id] === option}
+                      onChange={() => setAnswers((current) => ({ ...current, [q.id]: option }))}
+                    />
+                    <span>{option}{option === q.recommended ? " (recommended)" : ""}</span>
+                  </label>
+                ))}
+              </fieldset>
+            ))}
+            {submit.isError && <InlineAlert tone="error">{(submit.error as Error).message}</InlineAlert>}
+            <div className="br-inline-actions br-inline-actions--end">
+              <Button id={`submit-scope-${view.run.id}`} label="Submit answers" onClick={() => submit.mutate()} disabled={!complete || submit.isPending} />
+            </div>
+          </div>
+        ) : <Muted />}
       </Box>
       <Box title="Answers">
         {s.answers?.length ? <ul>{s.answers.map((a, i) => <li key={i}><code>{a.question_id}</code> {a.answer}</li>)}</ul> : <Muted />}
@@ -655,7 +693,7 @@ export function StagePanel({ view, stage, me, onPreview }: { view: RunView; stag
         actions={<Badge tone={state.tone} label={state.label} />}
       />
       <Divider variant="lowEmp" className="br-divider" />
-      {stage.state === "current" && view.run.status !== "completed" && (
+      {stage.state === "current" && view.run.status !== "completed" && view.run.status !== "cancelled" && (
         <InlineAlert tone="info"><strong>Next:</strong> {view.next_step}</InlineAlert>
       )}
       {body}

@@ -22,6 +22,7 @@ HARNESS_TOOLS = (
     "submit_spec", "submit_plan", "advance_stage", "wait_for_approval", "run_quality_checks", "submit_security_scan",
     "submit_review", "record_pull_request", "log_progress", "escalate", "retrieve_feature_context",
     "save_feature_context",
+    "wait_for_work",
 )
 SPECKIT_COMMANDS = ("constitution", "specify", "clarify", "plan", "tasks", "analyze", "checklist", "implement")
 SCAN_TYPES = ("open_source", "code")
@@ -87,8 +88,9 @@ class SddRules(BaseModel):
 
 class PolicyRules(BaseModel):
     always_allowed_tools: list[str] = Field(default_factory=lambda: [
-        "start_run", "get_run", "list_runs", "advance_stage", "log_progress", "escalate", "wait_for_approval"])
-    unmetered_tools: list[str] = Field(default_factory=lambda: ["escalate", "wait_for_approval"])
+        "start_run", "get_run", "list_runs", "advance_stage", "log_progress", "escalate", "wait_for_approval",
+        "wait_for_work"])
+    unmetered_tools: list[str] = Field(default_factory=lambda: ["escalate", "wait_for_approval", "wait_for_work"])
     default_tool_budget: int = Field(25, ge=1)
     max_consecutive_errors: int = Field(3, ge=1)
     # Keep agent sessions small and cheap.

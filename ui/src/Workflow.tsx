@@ -3,7 +3,7 @@ import type { CSSProperties, ReactNode } from "react";
 import { Badge, plural, titleCase, type Tone } from "./components";
 import type { RunView, StageView } from "./types";
 
-export type StepStatus = "pending" | "inProgress" | "waitingForApproval" | "completed" | "needsHelp";
+export type StepStatus = "pending" | "inProgress" | "waitingForApproval" | "completed" | "needsHelp" | "paused" | "terminated";
 
 export interface WorkflowStep {
   id: string;
@@ -27,6 +27,8 @@ export const STATUS_META: Record<StepStatus, { label: string; tone: Tone; icon: 
   waitingForApproval: { label: "Waiting for approval", tone: "warning", icon: "approval", fill: "--evr-content-status-warning-default" },
   completed: { label: "Completed", tone: "success", icon: "check", fill: "--evr-interactive-primary-default" },
   needsHelp: { label: "Needs help", tone: "error", icon: "flag", fill: "--evr-content-status-error-default" },
+  paused: { label: "Paused", tone: "neutral", icon: "pauseCircle", fill: "--evr-content-primary-lowemp" },
+  terminated: { label: "Terminated", tone: "neutral", icon: "x", fill: "--evr-content-primary-lowemp" },
 };
 
 export function stepStages(view: RunView, step: WorkflowStep): StageView[] {
@@ -43,6 +45,8 @@ export function stepStatus(view: RunView, step: WorkflowStep): StepStatus {
   if (!stages.some((s) => s.state === "current")) return "pending";
   if (view.run.status === "waiting_approval") return "waitingForApproval";
   if (view.run.status === "escalated") return "needsHelp";
+  if (view.run.status === "paused") return "paused";
+  if (view.run.status === "cancelled") return "terminated";
   return "inProgress";
 }
 
@@ -135,6 +139,7 @@ function subStatus(view: RunView, stage: StageView): StepStatus {
   if (stage.state === "todo") return "pending";
   if (view.run.status === "waiting_approval") return "waitingForApproval";
   if (view.run.status === "escalated") return "needsHelp";
+  if (view.run.status === "paused") return "paused";
   return "inProgress";
 }
 

@@ -19,6 +19,8 @@ from .scope import (AcceptanceCriterion, Analysis, Question, Task, assess_scope,
 from .store import Store, now
 
 ACTIVE, WAITING, ESCALATED, COMPLETED = "active", "waiting_approval", "escalated", "completed"
+CANCELLED, PAUSED = "cancelled", "paused"
+FINISHED = (COMPLETED, CANCELLED)
 SYSTEM = "system"
 DETAILS = ("status", "stage", "full")
 
@@ -166,6 +168,8 @@ class Engine:
             WAITING: "Call wait_for_approval.",
             ESCALATED: "A human must resume the run from the dashboard.",
             COMPLETED: "The run is finished.",
+            CANCELLED: "The owner terminated this run. Stop working on it.",
+            PAUSED: "The owner paused this run. Stop working on it until they resume it from the dashboard.",
         }.get(run["status"], "")
 
     def _missing_requirements(self, run: dict[str, Any], stage: StageDef) -> list[str]:
@@ -603,6 +607,8 @@ class Engine:
                        f"Only the builder who started this build ({run['owner']}) can approve its gates.", run["id"])
         if decision == "reject" and not (comment or "").strip():
             raise HarnessError("A rejection needs a comment explaining what to change.")
+        if run["status"] == PAUSED:
+            raise HarnessError("The build is paused. Resume it before deciding approvals.")
         notifications: list[dict] = []
         with self.store.tx() as conn:
             approval = self.store.get_approval(approval_id, conn)
@@ -661,8 +667,10 @@ class Engine:
 
     def _apply_change(self, conn, run: dict[str, Any], member: Member, text: str) -> dict[str, Any]:
         """Record a change request and send the run back to the change-request stage (spec, then a new plan)."""
-        if run["status"] == COMPLETED:
+        if run["status"] in FINISHED:
             raise HarnessError("The run is finished. Start a new build for further changes.")
+        if run["status"] == PAUSED:
+            raise HarnessError("The build is paused. Resume it before requesting changes.")
         pending = self.store.pending_approval(run["id"], conn)
         if pending:
             self.store.decide_approval(conn, pending["id"], "cancelled", member.name, "Superseded by a change request")
@@ -697,7 +705,7 @@ class Engine:
                 self._deny(member, "suggest", "The build owner decides suggestions, so they can only comment.", run_id)
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
-            if kind == "suggestion" and run["status"] == COMPLETED:
+            if kind == "suggestion" and run["status"] in FINISHED:
                 raise HarnessError("The run is finished. Start a new build for further changes.")
             items = run["data"].setdefault("discussion", [])
             if len(items) >= MAX_DISCUSSION_ITEMS:
@@ -760,7 +768,7 @@ class Engine:
             raise HarnessError(f"'{base}' does not look like a {suffix} file.")
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
-            if run["status"] == COMPLETED:
+            if run["status"] in FINISHED:
                 raise HarnessError("The run is finished.")
             inputs = run["data"].setdefault("inputs", {"repos": [], "jira": [], "links": [], "files": []})
             files = inputs.setdefault("files", [])
@@ -778,7 +786,7 @@ class Engine:
     def escalate(self, actor: Member | str, run_id: str, reason: str) -> None:
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
-            if run["status"] in (ESCALATED, COMPLETED):
+            if run["status"] in (ESCALATED, PAUSED, *FINISHED):
                 return
             run["status"] = ESCALATED
             self._event(conn, run, "run_escalated", actor, {"reason": reason[:2000]})
@@ -799,6 +807,45 @@ class Engine:
             run["data"]["checks_failed_attempts"] = 0
             run["data"]["security_failed_rounds"] = 0
             self._event(conn, run, "run_resumed", member, {"note": note[:1000]})
+            self.store.update_run(conn, run)
+        return {"status": run["status"], "current_stage": run["current_stage"]}
+
+    def pause(self, member: Member, run_id: str) -> dict[str, Any]:
+        """The owner pauses a build: no agent or watcher works on it until the owner resumes it."""
+        self._require_owner(member, run_id, "pause the build")
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            if run["status"] not in (ACTIVE, WAITING):
+                raise HarnessError(f"Only a build in progress can be paused; this one is {run['status']}.")
+            run["data"]["paused_from"] = run["status"]
+            run["status"] = PAUSED
+            self._event(conn, run, "run_paused", member, {})
+            self.store.update_run(conn, run)
+        return {"status": run["status"], "current_stage": run["current_stage"]}
+
+    def unpause(self, member: Member, run_id: str, note: str = "") -> dict[str, Any]:
+        self._require_owner(member, run_id, "resume the build")
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            if run["status"] != PAUSED:
+                raise HarnessError("Only a paused build can be resumed this way.")
+            run["status"] = run["data"].pop("paused_from", ACTIVE)
+            self._event(conn, run, "run_unpaused", member, {"note": note.strip()[:1000], "status": run["status"]})
+            self.store.update_run(conn, run)
+        return {"status": run["status"], "current_stage": run["current_stage"]}
+
+    def cancel(self, member: Member, run_id: str, reason: str = "") -> dict[str, Any]:
+        """The owner terminates a build. This is final: no agent or watcher picks it up again."""
+        self._require_owner(member, run_id, "terminate the build")
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            if run["status"] in FINISHED:
+                raise HarnessError(f"The run is already {run['status']}.")
+            pending = self.store.pending_approval(run_id, conn)
+            if pending:
+                self.store.decide_approval(conn, pending["id"], "cancelled", member.name, "Build terminated")
+            run["status"] = CANCELLED
+            self._event(conn, run, "run_cancelled", member, {"reason": reason.strip()[:1000]})
             self.store.update_run(conn, run)
         return {"status": run["status"], "current_stage": run["current_stage"]}
 

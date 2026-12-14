@@ -223,6 +223,56 @@ def test_reject_sends_back_with_feedback(engine, people):
     assert plan["id"] == "plan-v2" and plan["triggered_by"] == rejected["superseded_by"]
 
 
+def test_owner_terminates_a_run_and_it_is_final(engine, people):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id)
+    approval = engine.store.pending_approval(run_id)
+
+    assert engine.cancel(people["asha"], run_id, "  Not needed any more  ")["status"] == "cancelled"
+    assert engine.store.get_approval(approval["id"])["status"] == "cancelled"
+    assert engine.store.pending_approval(run_id) is None
+    event = engine.store.find_events("run_cancelled", run_id)[0]
+    assert event["actor"] == "asha" and event["payload"]["reason"] == "Not needed any more"
+    assert "terminated" in engine.agent_view(run_id, "status")["next_step"]
+
+    with pytest.raises(HarnessError, match="already cancelled"):
+        engine.decide(people["asha"], approval["id"], "approve")
+    with pytest.raises(HarnessError, match="terminated"):
+        engine.advance(people["asha_agent"], run_id, "gate_plan")
+    with pytest.raises(HarnessError, match="finished"):
+        engine.request_change(people["asha"], run_id, "Add a month filter")
+    with pytest.raises(HarnessError, match="Only escalated"):
+        engine.resume(people["asha"], run_id)
+    with pytest.raises(HarnessError, match="already cancelled"):
+        engine.cancel(people["asha"], run_id)
+    engine.escalate(people["asha"], run_id, "late failure")
+    assert engine.store.get_run(run_id)["status"] == "cancelled"
+
+
+def test_only_the_human_owner_can_terminate(engine, people):
+    run_id = start(engine, people)
+    for member in (people["priya"], people["asha_agent"], people["vik"]):
+        with pytest.raises(PermissionDenied):
+            engine.cancel(member, run_id)
+    assert engine.store.get_run(run_id)["status"] == "active"
+    assert any(e["payload"]["action"] == "terminate the build" for e in engine.store.find_events("action_blocked"))
+
+
+def test_escalated_run_can_be_terminated_but_completed_cannot(engine, people):
+    stuck = start(engine, people)
+    engine.escalate(people["asha"], stuck, "Needs help")
+    assert engine.cancel(people["asha"], stuck)["status"] == "cancelled"
+    assert engine.store.find_events("run_cancelled", stuck)[0]["payload"]["reason"] == ""
+
+    done = start(engine, people)
+    with engine.store.tx() as conn:
+        run = engine.store.get_run(done, conn)
+        run["status"] = "completed"
+        engine.store.update_run(conn, run)
+    with pytest.raises(HarnessError, match="already completed"):
+        engine.cancel(people["asha"], done)
+
+
 def test_failed_checks_escalate_after_retry_limit_and_resume(engine, people):
     run_id = start(engine, people)
     to_gate_plan(engine, people, run_id)

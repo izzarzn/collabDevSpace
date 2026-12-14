@@ -31,8 +31,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("buildroom.projector")
 
 MILESTONES = {"spec_submitted", "plan_submitted", "checks_completed", "review_passed", "review_failed",
-              "run_completed", "run_escalated"}
-TERMINAL_STATUSES = {"completed", "escalated"}
+              "run_completed", "run_escalated", "run_cancelled"}
+TERMINAL_STATUSES = {"completed", "escalated", "cancelled"}
 
 
 class _RunState:

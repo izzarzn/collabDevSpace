@@ -20,7 +20,7 @@ _FRONTMATTER = re.compile(r"^---\s*\n(.*?)\n---\s*(\n|$)", re.S)
 
 
 def read_frontmatter_tools(path: Path) -> list[str]:
-    match = _FRONTMATTER.match(path.read_text(encoding="utf-8"))
+    match = _FRONTMATTER.match(path.read_text(encoding="utf-8-sig"))
     meta = (yaml.safe_load(match.group(1)) if match else None) or {}
     return [str(t) for t in meta.get("tools") or []]
 

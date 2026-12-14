@@ -1,13 +1,13 @@
 import {
-  Avatar, Button, ContentContainer, Icon, IconButton, NotificationBanner, NotificationBannerBody,
-  NotificationBannerFooter, NotificationBannerFooterActions, NotificationBannerHeader, Omnibar, Tooltip,
+  Avatar, Button, ContentContainer, Icon, IconButton, Modal, ModalBody, ModalFooter, ModalHeader, NotificationBanner, NotificationBannerBody,
+  NotificationBannerFooter, NotificationBannerFooterActions, NotificationBannerHeader, Omnibar, TextField, Tooltip,
 } from "@ceridianhcm/components";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, artifactUrl, attachmentUrl } from "./api";
 import {
-  CopyButton, Empty, ExternalLink, FileRow, capitalize, formatSize, initials, PageState, PreviewDialog, safeHref, StatusBadge, timeAgo, upperFirst,
+  CopyButton, Empty, ExternalLink, FileRow, capitalize, formatSize, InlineAlert, initials, PageState, PreviewDialog, safeHref, StatusBadge, timeAgo, upperFirst,
 } from "./components";
 import { Discussion } from "./Discussion";
 import { actorLabel, describeEvent } from "./events";
@@ -78,6 +78,102 @@ function EscalationBanner({ view, me }: { view: RunView; me: Me }) {
         </NotificationBannerFooter>
       )}
     </NotificationBanner>
+  );
+}
+
+function TerminatedBanner({ view }: { view: RunView }) {
+  if (view.run.status !== "cancelled") return null;
+  const event = view.events.filter((e) => e.type === "run_cancelled").pop();
+  const reason = String(event?.payload.reason ?? "");
+  return (
+    <NotificationBanner id="terminated" status="info">
+      <NotificationBannerHeader id="terminated-header"><span className="evrBodyText1 evrDemiBold">This build was terminated{event ? ` by ${event.actor}` : ""}</span></NotificationBannerHeader>
+      <NotificationBannerBody id="terminated-body">{reason || "No agent will pick it up again. Start a new build to continue the work."}</NotificationBannerBody>
+    </NotificationBanner>
+  );
+}
+
+function TerminateButton({ view, me }: { view: RunView; me: Me }) {
+  const client = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [reason, setReason] = useState("");
+  const terminate = useMutation({
+    mutationFn: () => api.cancel(view.run.id, reason.trim()),
+    onSuccess: () => {
+      setOpen(false);
+      setReason("");
+      void client.invalidateQueries({ queryKey: ["run", view.run.id] });
+      void client.invalidateQueries({ queryKey: ["runs"] });
+    },
+  });
+  const finished = view.run.status === "completed" || view.run.status === "cancelled";
+  if (finished || view.run.owner !== me.name) return null;
+  const close = () => { setOpen(false); terminate.reset(); };
+  return (
+    <>
+      <Button id="build-terminate" variant="secondaryNeutral" size="small" label="Terminate build" onClick={() => setOpen(true)} />
+      <Modal id="terminate-dialog" size="sm" open={open} onClose={close} ariaLabelledBy="terminate-dialog-header">
+        <ModalHeader id="terminate-dialog-header" title="Terminate build" onCloseButtonClick={close} closeButtonAriaLabel="Close" />
+        <ModalBody id="terminate-dialog-body">
+          <div className="br-dialog-form">
+            <p className="evrBodyText2">Are you sure you want to terminate this build?</p>
+            <TextField id="terminate-reason" label="Reason (optional)" value={reason} onChange={setReason} maxLength={1000} />
+            {terminate.isError && <InlineAlert tone="error" onDismiss={() => terminate.reset()}>{(terminate.error as Error).message}</InlineAlert>}
+          </div>
+        </ModalBody>
+        <ModalFooter id="terminate-dialog-footer">
+          <div className="br-inline-actions br-inline-actions--split">
+            <Button id="terminate-cancel" variant="secondaryNeutral" label="Cancel" onClick={close} />
+            <Button id="terminate-confirm" variant="primary" label="Terminate" disabled={terminate.isPending} onClick={() => terminate.mutate()} />
+          </div>
+        </ModalFooter>
+      </Modal>
+    </>
+  );
+}
+
+function PauseButton({ view, me }: { view: RunView; me: Me }) {
+  const client = useQueryClient();
+  const [open, setOpen] = useState(false);
+  const [note, setNote] = useState("");
+  const paused = view.run.status === "paused";
+  const refresh = () => {
+    void client.invalidateQueries({ queryKey: ["run", view.run.id] });
+    void client.invalidateQueries({ queryKey: ["runs"] });
+  };
+  const pause = useMutation({ mutationFn: () => api.pause(view.run.id), onSuccess: refresh });
+  const resume = useMutation({
+    mutationFn: () => api.unpause(view.run.id, note.trim()),
+    onSuccess: () => {
+      setOpen(false);
+      setNote("");
+      refresh();
+    },
+  });
+  const canToggle = paused || view.run.status === "active" || view.run.status === "waiting_approval";
+  if (!canToggle || view.run.owner !== me.name) return null;
+  const close = () => { setOpen(false); resume.reset(); };
+  return (
+    <>
+      <Button id="build-pause" variant="secondaryNeutral" size="small" label={paused ? "Resume" : "Pause build"}
+        disabled={pause.isPending} onClick={() => (paused ? setOpen(true) : pause.mutate())} />
+      {pause.isError && <InlineAlert tone="error" onDismiss={() => pause.reset()}>{(pause.error as Error).message}</InlineAlert>}
+      <Modal id="resume-dialog" size="sm" open={open} onClose={close} ariaLabelledBy="resume-dialog-header">
+        <ModalHeader id="resume-dialog-header" title="Resume build" onCloseButtonClick={close} closeButtonAriaLabel="Close" />
+        <ModalBody id="resume-dialog-body">
+          <div className="br-dialog-form">
+            <TextField id="resume-note" label="Comments (optional)" value={note} onChange={setNote} maxLength={1000} />
+            {resume.isError && <InlineAlert tone="error" onDismiss={() => resume.reset()}>{(resume.error as Error).message}</InlineAlert>}
+          </div>
+        </ModalBody>
+        <ModalFooter id="resume-dialog-footer">
+          <div className="br-inline-actions br-inline-actions--split">
+            <Button id="resume-cancel" variant="secondaryNeutral" label="Cancel" onClick={close} />
+            <Button id="resume-confirm" variant="primary" label="Resume" disabled={resume.isPending} onClick={() => resume.mutate()} />
+          </div>
+        </ModalFooter>
+      </Modal>
+    </>
   );
 }
 
@@ -155,6 +251,8 @@ export function BuildDetail() {
                 endSection={
                   <div className="br-omnibar-actions">
                     <StatusBadge status={run.status} />
+                    <PauseButton view={v} me={me.data} />
+                    <TerminateButton view={v} me={me.data} />
                     {run.data.pull_request && (
                       <Button id="build-pr" variant="secondary" size="small" endIcon="linkNewWindow" label={`PR #${run.data.pull_request.number}`}
                         onClick={() => window.open(run.data.pull_request!.url, "_blank", "noopener,noreferrer")} />
@@ -166,6 +264,7 @@ export function BuildDetail() {
 
               <SummaryStrip view={v} />
               <EscalationBanner view={v} me={me.data} />
+              <TerminatedBanner view={v} />
               {run.current_stage === "intake" && run.status === "active" && (
                 <div className="br-callout">
                   <Icon name="information" size="md" fill="--evr-content-status-informative-default" />

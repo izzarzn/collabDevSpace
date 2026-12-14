@@ -241,8 +241,21 @@ class Store:
             row = rows[0] if rows else None
         return _run(row) if row else None
 
-    def list_runs(self, limit: int = 100) -> list[dict[str, Any]]:
-        return [_run(r) for r in self._query("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,))]
+    def list_runs(self, limit: int = 100, owner: str | None = None) -> list[dict[str, Any]]:
+        if owner is None:
+            rows = self._query("SELECT * FROM runs ORDER BY created_at DESC LIMIT ?", (limit,))
+        else:
+            rows = self._query("SELECT * FROM runs WHERE owner = ? ORDER BY created_at DESC LIMIT ?", (owner, limit))
+        return [_run(r) for r in rows]
+
+    def owner_runs_in_status(self, owner: str, statuses: tuple[str, ...], limit: int = 500) -> list[dict[str, Any]]:
+        """Oldest first, so a watcher works through its backlog in start order."""
+        marks = ", ".join("?" * len(statuses))
+        rows = self._query(
+            f"SELECT * FROM runs WHERE owner = ? AND status IN ({marks}) ORDER BY created_at, rowid LIMIT ?",
+            (owner, *statuses, limit),
+        )
+        return [_run(r) for r in rows]
 
     # ------------------------------------------------------------- approvals
     def insert_approval(self, conn: sqlite3.Connection, run_id: str, stage: str) -> int:
