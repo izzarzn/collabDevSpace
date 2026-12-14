@@ -96,6 +96,7 @@ reports:
 | `log_progress` | always | One line per task or milestone |
 | `escalate` | always, unmetered | Unsafe request, `spec_kit` missing, or stuck |
 | `wait_for_approval` | always, unmetered | `status == waiting_approval` |
+| `wait_for_work` | always, unmetered | Conductor watch mode: waits (max 55 s per call) for the caller's oldest `active` run. Runs with unanswered scope questions are listed in `waiting_answers` and come back once answered. One watch chat per person: two chats of the same owner can pick up the same run. |
 | `scan_repo`, `save_conventions` | `repo_scan` | Once each |
 | `retrieve_feature_context`, `save_feature_context` | `repo_scan` | Once each, after `scan_repo` and before reading source files (see below) |
 | `assess_scope`, `record_clarifications` | `scope` | Each question round |

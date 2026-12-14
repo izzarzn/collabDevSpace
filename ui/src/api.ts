@@ -133,6 +133,11 @@ export const api = {
   decideApproval: (approvalId: number, decision: "approve" | "reject", comment: string) =>
     post<unknown>(`/api/approvals/${approvalId}/decision`, { decision, comment: comment || null }),
   resume: (id: string) => post<unknown>(`${runPath(id)}/resume`, { note: "" }),
+  submitClarifications: (id: string, answers: { question_id: string; answer: string }[]) =>
+    post<unknown>(`${runPath(id)}/clarifications`, { answers }),
+  cancel: (id: string, reason: string) => post<unknown>(`${runPath(id)}/cancel`, { reason }),
+  pause: (id: string) => post<unknown>(`${runPath(id)}/pause`, {}),
+  unpause: (id: string, note: string) => post<unknown>(`${runPath(id)}/unpause`, { note }),
   text: async (url: string) => (await fetchFile(url)).text(),
   download: async (url: string, name: string) => {
     const blob = await (await fetchFile(`${url}${url.includes("?") ? "&" : "?"}download=1`)).blob();

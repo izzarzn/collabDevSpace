@@ -162,9 +162,10 @@ sdd:
 # Harness-wide tool policies (enforced on every Build Room MCP call).
 policies:
   # Run-independent or always-safe tools. Everything else must be listed in the stage's `tools`.
-  always_allowed_tools: [start_run, get_run, list_runs, advance_stage, log_progress, escalate, wait_for_approval]
+  always_allowed_tools: [start_run, get_run, list_runs, advance_stage, log_progress, escalate, wait_for_approval,
+                         wait_for_work]
   # Tools that never count towards a budget (stopping and waiting must always work).
-  unmetered_tools: [escalate, wait_for_approval]
+  unmetered_tools: [escalate, wait_for_approval, wait_for_work]
   # Stage budget when a stage sets no tool_budget.
   default_tool_budget: 25
   # Rejected calls in a row in one stage before the run is escalated to a human

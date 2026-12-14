@@ -22,6 +22,17 @@ h1, h2, h3, h4, p { margin: 0; }
 .br-stack { display: grid; gap: var(--evr-spacing-sm); }
 .br-inline-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--evr-spacing-2xs); }
 .br-inline-actions--end { justify-content: flex-end; }
+.br-inline-actions--split { justify-content: space-between; width: 100%; }
+/* Everest has no destructive Button variant: tint the neutral one with the error status tokens. */
+#build-terminate {
+  background-color: var(--evr-surfaces-status-error-lowemp);
+  border-color: var(--evr-borders-status-error);
+  color: var(--evr-content-status-error-default);
+}
+#build-terminate:hover { background-color: var(--evr-surfaces-status-error-hovered); }
+#build-terminate:active { background-color: var(--evr-surfaces-status-error-pressed); }
+/* Room for the focus ring, which the modal body would otherwise clip. */
+.br-dialog-form { display: grid; gap: var(--evr-spacing-md); padding: var(--evr-spacing-3xs); }
 .br-divider { width: 100%; }
 .br-page-state { display: grid; justify-items: center; gap: var(--evr-spacing-xs); padding: var(--evr-spacing-xl); }
 
@@ -489,3 +500,9 @@ h1, h2, h3, h4, p { margin: 0; }
   .br-workflow, .br-summary-strip { grid-template-columns: minmax(0, 1fr); }
   .br-wf { position: static; max-block-size: none; }
 }
+
+
+.br-scope-question { border: 0; margin: 0 0 var(--evr-spacing-sm); padding: 0; }
+.br-scope-question legend { margin-bottom: var(--evr-spacing-2xs); }
+.br-scope-option { display: flex; align-items: flex-start; gap: var(--evr-spacing-2xs); margin: var(--evr-spacing-3xs) 0; }
+.br-scope-option input { margin-top: 3px; }

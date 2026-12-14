@@ -19,7 +19,9 @@ const RUN_STATUS: Record<RunStatus, { label: string; tone: Tone }> = {
   active: { label: "In progress", tone: "info" },
   waiting_approval: { label: "Waiting for approval", tone: "warning" },
   escalated: { label: "Needs help", tone: "error" },
+  paused: { label: "Paused", tone: "neutral" },
   completed: { label: "Completed", tone: "success" },
+  cancelled: { label: "Terminated", tone: "neutral" },
 };
 
 const SUGGESTION_STATUS: Record<SuggestionStatus, { label: string; tone: Tone }> = {

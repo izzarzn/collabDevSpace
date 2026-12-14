@@ -147,6 +147,19 @@ class ResumeRequest(BaseModel):
     note: str = Field(default="", max_length=1000)
 
 
+class ScopeAnswer(BaseModel):
+    question_id: str = Field(min_length=1, max_length=20)
+    answer: str = Field(min_length=1, max_length=1000)
+
+
+class ScopeAnswersRequest(BaseModel):
+    answers: list[ScopeAnswer] = Field(min_length=1, max_length=5)
+
+
+class CancelRequest(BaseModel):
+    reason: str = Field(default="", max_length=1000)
+
+
 class RepoInput(BaseModel):
     url: str = Field(pattern=r"^https://[A-Za-z0-9.-]+(:\d+)?/[A-Za-z0-9._~/-]+$", max_length=300)
     branch: str = Field(default="main", pattern=r"^[A-Za-z0-9._/-]{1,100}$")
@@ -462,9 +475,42 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     def change_request(run_id: str, body: ChangeRequest, request: Request) -> dict[str, Any]:
         return engine.request_change(member_of(request), run_id, body.text)
 
+    @app.post("/api/runs/{run_id}/clarifications")
+    def submit_clarifications(run_id: str, body: ScopeAnswersRequest, request: Request) -> dict[str, Any]:
+        run_id = run_for(request, run_id)
+        member = member_of(request)
+        run = engine.store.get_run(run_id)
+        scope = run["data"].get("scope", {})
+        open_questions = scope.get("open_questions", [])
+        by_id = {q["id"]: q for q in open_questions}
+        submitted = [a.model_dump() for a in body.answers]
+        if len(submitted) != len(open_questions) or len({a["question_id"] for a in submitted}) != len(submitted):
+            raise HarnessError("Answer every open question exactly once.")
+        for answer in submitted:
+            question = by_id.get(answer["question_id"])
+            if question is None:
+                raise HarnessError(f"Unknown scope question: {answer["question_id"]}")
+            if answer["answer"] not in question.get("options", []):
+                raise HarnessError(f"Invalid answer for question: {answer["question_id"]}")
+        if run["status"] == "escalated":
+            engine.resume(member, run_id)
+        return engine.record_clarifications(member, run_id, submitted, [])
+
     @app.post("/api/runs/{run_id}/resume")
     def resume(run_id: str, body: ResumeRequest, request: Request) -> dict[str, Any]:
         return engine.resume(member_of(request), run_id, body.note)
+
+    @app.post("/api/runs/{run_id}/cancel")
+    def cancel(run_id: str, body: CancelRequest, request: Request) -> dict[str, Any]:
+        return engine.cancel(member_of(request), run_id, body.reason)
+
+    @app.post("/api/runs/{run_id}/pause")
+    def pause(run_id: str, request: Request) -> dict[str, Any]:
+        return engine.pause(member_of(request), run_id)
+
+    @app.post("/api/runs/{run_id}/unpause")
+    def unpause(run_id: str, body: ResumeRequest, request: Request) -> dict[str, Any]:
+        return engine.unpause(member_of(request), run_id, body.note)
 
     @app.get("/api/runs/{run_id}/views/{name}")
     def get_view(run_id: str, name: str, request: Request, download: bool = False) -> Response:

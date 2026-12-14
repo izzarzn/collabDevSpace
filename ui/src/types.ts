@@ -1,4 +1,4 @@
-export type RunStatus = "active" | "waiting_approval" | "escalated" | "completed";
+export type RunStatus = "active" | "waiting_approval" | "escalated" | "paused" | "completed" | "cancelled";
 export type SuggestionStatus = "proposed" | "in_progress" | "approved" | "rejected";
 export type SuggestionDecision = Exclude<SuggestionStatus, "proposed">;
 export type DiscussionKind = "comment" | "suggestion";
@@ -180,7 +180,7 @@ export interface ScopeData {
   decision?: string;
   rounds_used?: number;
   checklist?: Record<string, boolean>;
-  open_questions?: { id: string; text?: string; question?: string }[];
+  open_questions?: { id: string; text?: string; question?: string; checklist_item?: string; options?: string[]; recommended?: string }[];
   answers?: { question_id: string; answer: string }[];
   assumptions?: string[];
 }

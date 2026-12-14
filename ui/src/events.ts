@@ -35,6 +35,8 @@ const DESCRIBE: Record<string, (p: Record<string, any>) => string> = {
   attachment_added: (p) => `file attached: ${p.name}`,
   run_escalated: (p) => `escalated: ${p.reason}`,
   run_resumed: () => "build resumed",
+  run_paused: () => "build paused",
+  run_unpaused: (p) => p.note ? `build resumed: ${p.note}` : "build resumed",
   run_completed: () => "build completed",
   agent_note: (p) => String(p.message ?? ""),
   action_blocked: (p) => `blocked: ${p.action}`,

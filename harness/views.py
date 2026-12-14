@@ -38,9 +38,15 @@ CHECK_PROGRESS = {"checks_started", "check_step"}
 RUN_STATUS = {
     "run_started": "active", "approval_requested": "waiting_approval", "approval_approved": "active",
     "approval_rejected": "active", "change_requested": "active", "run_escalated": "escalated",
-    "run_resumed": "active", "run_completed": "completed",
+    "run_resumed": "active", "run_completed": "completed", "run_cancelled": "cancelled", "run_paused": "paused",
 }
 SYNTHESIS_PENDING = "Synthesis in progress..."
+
+
+def _status_after(event: dict[str, Any], status: str) -> str:
+    if event.get("type") == "run_unpaused":
+        return (event.get("payload") or {}).get("status") or "active"
+    return RUN_STATUS.get(event.get("type", ""), status)
 
 
 def _one_line(value: Any, limit: int = 300) -> str:
@@ -113,7 +119,7 @@ def project_ui_manifest(events: list[dict[str, Any]]) -> dict[str, Any]:
         seq, etype = event["seq"], event.get("type", "")
         payload = event.get("payload") or {}
         run["id"] = run["id"] or event.get("run_id")
-        status = RUN_STATUS.get(etype, status)
+        status = _status_after(event, status)
 
         step = STAGE_STEPS.get(event.get("stage") or "")
         if step and (step != current or (etype == "stage_started" and pending_trigger)):
@@ -198,7 +204,8 @@ def project_ui_manifest(events: list[dict[str, Any]]) -> dict[str, Any]:
         if status == "completed" or i < current_index:
             step["status"] = "done"
         elif i == current_index:
-            step["status"] = {"waiting_approval": "waiting", "escalated": "escalated"}.get(status, "active")
+            step["status"] = {"waiting_approval": "waiting", "escalated": "escalated",
+                              "cancelled": "cancelled", "paused": "paused"}.get(status, "active")
             if name == "Testing" and testing_failed and step["status"] == "active":
                 step["status"] = "failed"
         step["summary"] = step["entries"][-1]["summary"] if step["entries"] else ""
@@ -229,7 +236,7 @@ def project_dev_report(events: list[dict[str, Any]], synthesis_cache: dict[str, 
     last_seq = events[-1]["seq"] if events else 0
     status = "active"
     for e in events:
-        status = RUN_STATUS.get(e.get("type", ""), status)
+        status = _status_after(e, status)
 
     out = [f"# Developer report: {_one_line(started.get('title') or 'Untitled build', 120)}", ""]
     out += [f"- Run: `{_one_line(events[0].get('run_id') if events else '')}`",
@@ -484,8 +491,16 @@ def _template_rationale(events: list[dict[str, Any]]) -> str:
             lines.append(f"- Escalated to a human: {_one_line(p.get('reason'))}")
         elif etype == "run_resumed":
             lines.append(f"- Resumed by {actor}.")
+        elif etype == "run_paused":
+            lines.append(f"- Paused by {actor}.")
+        elif etype == "run_unpaused":
+            note = _one_line(p.get("note"))
+            lines.append(f"- Resumed by {actor}" + (f": {note}" if note else "."))
         elif etype == "run_completed":
             lines.append("- Release approved; the build is complete.")
+        elif etype == "run_cancelled":
+            reason = _one_line(p.get("reason"))
+            lines.append(f"- Terminated by {actor}" + (f": {reason}" if reason else "."))
     return "\n".join(lines) or "- No decisions recorded yet."
 
 
@@ -535,6 +550,8 @@ def _template_stakeholder(manifest: dict[str, Any]) -> str:
         "completed": "Finished. The release was approved.",
         "waiting_approval": f"Waiting for a team member's approval ({step} step).",
         "escalated": f"Paused. The build needs help from the team ({step} step).",
+        "cancelled": f"Stopped. The owner terminated the build ({step} step).",
+        "paused": f"Paused by the owner ({step} step).",
     }.get(status, f"In progress ({step} step).")
 
     out = [f"# {_one_line(run.get('title') or 'Feature build', 120)}: status update", "", f"**Status:** {where}", "",
