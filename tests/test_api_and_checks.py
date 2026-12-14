@@ -98,6 +98,15 @@ def test_mcp_blocks_tool_outside_its_stage(client):
     assert "submit_spec" not in view["policy"]["allowed_tools"]
 
 
+def test_ui_preview_link_is_only_for_the_review_stage(client):
+    res = mcp_call(client, "bra_asha", "tools/call", {"name": "start_run", "arguments": {
+        "title": "Leave widget", "idea": "Show leave balance", "repo_url": "https://github.com/org/repo"}})
+    run_id = json.loads(res.json()["result"]["content"][0]["text"])["run"]["id"]
+    res = mcp_call(client, "bra_asha", "tools/call", {"name": "get_ui_preview", "arguments": {"run_id": run_id}}, id_=2)
+    result = res.json()["result"]
+    assert result["isError"] and "not allowed in stage 'intake'" in result["content"][0]["text"]
+
+
 def test_event_stream_is_pushed_and_loses_nothing_for_a_slow_client():
     async def scenario():
         hub = Broadcaster(heartbeat=5)  # long heartbeat: delivery below must come from the push

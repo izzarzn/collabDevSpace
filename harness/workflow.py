@@ -6,7 +6,9 @@ import re
 import secrets
 from collections.abc import Callable
 from datetime import UTC, datetime
+from fnmatch import fnmatchcase
 from typing import Any
+from urllib.parse import urlsplit
 
 from .checks import compact_results
 from .checks import compact_event
@@ -15,6 +17,7 @@ from .metrics import METRICS
 from .notify import Notifier
 from .pipeline import REMEDIATION_LEVELS, TRIAGE_TOOL, Pipeline, StageDef
 from .policy import HarnessError, Member, PermissionDenied, mask_secrets
+from .preview import LOCAL_HOSTS
 from .scope import (AcceptanceCriterion, Analysis, Question, Task, assess_scope, validate_plan, validate_repo_path,
                     validate_spec)
 from .store import Store, now
@@ -34,12 +37,12 @@ STAGE_CONTEXT: dict[str, tuple[str, ...]] = {
     "scope": ("idea", "inputs", "stack", "conventions", "scope", "feature_context"),
     "spec": ("idea", "inputs", "conventions", "scope", "spec", "change_requests", "feature_context"),
     "plan": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos"),
-    "build": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos"),
+    "build": ("conventions", "commands", "spec", "plan", "feature_context", "reference_repos", "ui_check"),
     "quality": ("commands", "checks", "security"),
-    "review": ("conventions", "spec", "plan", "checks", "security"),
+    "review": ("conventions", "spec", "plan", "checks", "security", "ui_changes"),
     "pull_request": ("spec", "plan", "scope", "checks", "security", "pull_request"),
 }
-VERSIONED = ("spec", "plan", "checks", "security", "review")
+VERSIONED = ("spec", "plan", "ui_check", "checks", "security", "review")
 DISCUSSION_KINDS = ("comment", "suggestion")
 SUGGESTION_DECISIONS = ("in_progress", "approved", "rejected")
 MAX_DISCUSSION_ITEMS = 500
@@ -50,8 +53,8 @@ TEXT_TYPES = {".md", ".txt", ".json", ".csv", ".yaml", ".yml", ".log", ".feature
 # Binary types are accepted only when their leading bytes match the extension.
 BINARY_TYPES = {".pdf": (b"%PDF-",), ".docx": (b"PK\x03\x04",), ".xlsx": (b"PK\x03\x04",),
                 ".png": (b"\x89PNG\r\n\x1a\n",), ".jpg": (b"\xff\xd8\xff",), ".jpeg": (b"\xff\xd8\xff",)}
-_REQUIREMENT_KIND = {"spec": "spec", "plan": "plan", "checks_passed": "checks", "security_passed": "security",
-                     "review_passed": "review"}
+_REQUIREMENT_KIND = {"spec": "spec", "plan": "plan", "ui_checked": "ui_check", "checks_passed": "checks",
+                     "security_passed": "security", "review_passed": "review"}
 GRAPH_SOURCES = ("graph", "mixed", "cache")
 MAX_CONTEXT_FILES = 15
 MAX_INSPECTED_FILES = 40
@@ -105,6 +108,46 @@ def finding_key(finding: dict[str, Any]) -> str:
     """Identity of a finding across commits: scan, CVE or rule, and package or file (not the line)."""
     where = finding.get("package") or finding.get("file") or ""
     return "|".join((finding["scan"], str(finding["id"]).strip().lower(), str(where).strip().lower()))
+
+
+def check_ui_evidence(criteria: list[dict[str, Any]], evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every UI criterion is covered and every 'observed' entry says where, what was done and what was seen.
+    Returns the UI criteria that could not be opened in a browser (code_read with a blocked_reason)."""
+    ui_ids = [c["id"] for c in criteria if c.get("ui")]
+    covered = {e["ac_id"] for e in evidence}
+    missing = [i for i in ui_ids if i not in covered]
+    if missing:
+        raise HarnessError("Walk through every UI acceptance criterion with the Playwright MCP and record it in "
+                           f"ui_evidence. Missing: {', '.join(missing)}.")
+    vague = [e["ac_id"] for e in evidence
+             if e["method"] == "observed" and not (e.get("url") and e.get("steps") and e.get("observed"))]
+    if vague:
+        raise HarnessError("observed ui_evidence needs url (the get_ui_preview link, or localhost), steps and "
+                           f"observed (what the page showed). Incomplete: {', '.join(vague)}.")
+    blocked = [e for e in evidence if e["method"] == "code_read" and e["ac_id"] in ui_ids]
+    unexplained = [e["ac_id"] for e in blocked if not e.get("blocked_reason")]
+    if unexplained:
+        raise HarnessError(f"{', '.join(unexplained)}: UI criteria must be observed in the browser. If the UI "
+                           "cannot be opened, set blocked_reason (the run is then escalated to a human).")
+    return blocked
+
+
+def ui_files(changed_files: list[dict[str, Any]], patterns: list[str]) -> list[str]:
+    """Changed paths (old and new path of renames) that match a ui_checks.ui_paths pattern."""
+    paths = dict.fromkeys(p for f in changed_files for p in (f.get("path"), f.get("from")) if p)
+    globs = [g.lower() for g in patterns]
+    return [p for p in paths if any(fnmatchcase(p.lower(), g) for g in globs)]
+
+
+def _local_url(url: str) -> bool:
+    parts = urlsplit(url.strip())
+    return parts.scheme in ("http", "https") and parts.hostname in LOCAL_HOSTS
+
+
+def _needs_ui_criteria(changed: list[str]) -> str:
+    shown = ", ".join(changed[:5]) + (", ..." if len(changed) > 5 else "")
+    return (f"UI files changed ({shown}) but no acceptance criterion has ui: true. Mark every criterion that a user "
+            "checks in a web page with ui: true, so it is walked through in a browser.")
 
 
 def _severity_counts(findings: list[dict[str, Any]]) -> dict[str, int]:
@@ -197,6 +240,8 @@ class Engine:
             and (data["scope"]["decision"] != "assume" or bool(data["scope"].get("assumptions"))),
             "spec": bool(current(data, "spec")),
             "plan": bool(current(data, "plan")),
+            "ui_checked": not self.pipeline.ui_checks.require_local_check
+            or bool((current(data, "ui_check") or {}).get("passed")),
             "checks_passed": bool((current(data, "checks") or {}).get("passed")),
             "security_passed": security_passed(data),
             "review_passed": bool((current(data, "review") or {}).get("passed")),
@@ -409,6 +454,7 @@ class Engine:
         profile = data.get("repo_profile") or {}
         scope = data.get("scope") or {}
         checks = current(data, "checks")
+        ui_check = current(data, "ui_check")
         available = {
             "idea": lambda: run["idea"],
             "stack": lambda: profile.get("stack"),
@@ -431,6 +477,10 @@ class Engine:
             "pull_request": lambda: data.get("pull_request"),
             "feature_context": lambda: {k: v for k, v in data["feature_context"].items() if k != "metrics"}
             if data.get("feature_context") else None,
+            "ui_check": lambda: {"ui_paths": self.pipeline.ui_checks.ui_paths,
+                                 "last": {k: ui_check.get(k) for k in ("sha", "outcome", "passed", "ui_files")}
+                                 if ui_check else None},
+            "ui_changes": lambda: (checks or {}).get("ui_files"),
         }
         context = {key: available[key]() for key in STAGE_CONTEXT.get(stage_id, ())}
         return {k: v for k, v in context.items() if v}
@@ -494,9 +544,14 @@ class Engine:
             "spec": f"Write {folder}/spec.md and call submit_spec with its acceptance criteria.",
             "plan": f"Write {folder}/plan.md and {folder}/tasks.md, then call submit_plan with the tasks"
                     + (" and the analyze result." if self.pipeline.sdd and self.pipeline.sdd.require_analysis else "."),
+            "ui_checked": f"Push branch '{run['branch']}', start the app locally and walk through every UI acceptance "
+                          "criterion (ui: true) with the Playwright MCP on http://localhost:<port>, then call "
+                          "submit_ui_check with the commit sha and the results. Call it even when no UI file "
+                          "changed: the harness reads the diff.",
             "checks_passed": f"Commit, push branch '{run['branch']}', then call run_quality_checks with the commit sha.",
             "security_passed": self._security_hint(run) if "security_passed" in missing else "",
-            "review_passed": "Review the change with the checklist and call submit_review.",
+            "review_passed": "Review the change with the checklist. Walk through every UI acceptance criterion "
+                             "(ui: true) with the Playwright MCP on the get_ui_preview link, then call submit_review.",
             "pull_request": "Open the pull request (or reuse the existing one) and call record_pull_request.",
         }
         parts = [f"Stage '{stage.id}' ({stage.title}), agent: {stage.agent or 'conductor'}."]
@@ -1281,11 +1336,11 @@ class Engine:
             self.store.update_run(conn, run)
             return {"next_step": self.guidance(run)}
 
-    def checks_context(self, run_id: str) -> dict[str, Any]:
+    def checks_context(self, run_id: str, requirement: str = "checks_passed") -> dict[str, Any]:
         run = self.store.get_run(run_id)
         if not run:
             raise HarnessError(f"Unknown run '{run_id}'.")
-        self._require_stage(run, "checks_passed")
+        self._require_stage(run, requirement)
         if not run["data"].get("repo_profile"):
             raise HarnessError("No repo profile. The repo scan must run first.")
         return run
@@ -1313,6 +1368,7 @@ class Engine:
                 "failed_attempts": failed_attempts,
                 "tests": {k: tests.get(k) for k in ("source", "passed", "failed", "skipped", "total")},
                 "config_changes": compact["config_changes"],
+                "ui_files": ui_files(compact["changed_files"], self.pipeline.ui_checks.ui_paths)[:50],
                 "artifact_refs": compact["artifact_refs"],
             })
             data["checks_failed_attempts"] = failed_attempts
@@ -1437,6 +1493,59 @@ class Engine:
             return {**result, "escalated": True, "next_step": "Stop. A human must help; the run is escalated."}
         return {**result, "escalated": False, "next_step": self.guidance(self.store.get_run(run_id))}
 
+    def record_ui_check(self, member: Member, run_id: str, sha: str, changed_files: list[dict[str, Any]],
+                        results: list[dict[str, Any]]) -> dict[str, Any]:
+        """The Builder's Playwright walk-through on a local server, judged against the UI files the pushed commit
+        changed (ui_checks.ui_paths). No UI change passes; a UI change needs every ui: true criterion observed."""
+        results = [{**e, "source": "local"} if e.get("url") else e for e in results[:20]]
+        remote = sorted({e["ac_id"] for e in results if e.get("url") and not _local_url(e["url"])})
+        if remote:
+            raise HarnessError(f"{', '.join(remote)}: the local UI check runs on the app started on your machine. "
+                               "Use http://localhost:<port>/... urls.")
+        escalate_reason = None
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            self._require_stage(run, "ui_checked")
+            spec = current(run["data"], "spec")
+            criteria = spec["acceptance_criteria"] if spec else []
+            unknown = sorted({e["ac_id"] for e in results} - {c["id"] for c in criteria})
+            if unknown:
+                raise HarnessError(f"results name unknown acceptance criteria: {unknown}. Use ids from the spec.")
+            changed = ui_files(changed_files, self.pipeline.ui_checks.ui_paths)
+            blocked: list[dict[str, Any]] = []
+            if not changed:
+                outcome = "no_ui_change"
+            elif not any(c.get("ui") for c in criteria):
+                outcome = "needs_ui_criteria"
+            else:
+                blocked = check_ui_evidence(criteria, results)
+                # A failure is fixed in the build; only a check that would pass needs the blocked UI escalated.
+                outcome = ("failed" if any(e["result"] == "fail" for e in results)
+                           else "blocked" if blocked else "passed")
+            entry = self._append_version(run, "ui_check", {
+                "sha": sha, "outcome": outcome, "passed": outcome in ("no_ui_change", "passed"),
+                "ui_files": changed[:50], "results": results})
+            event, _ = self._event(conn, run, "ui_check_recorded", member, entry)
+            if outcome == "needs_ui_criteria":
+                self._add_triage_item(conn, run, member, "ui_check", event["id"], _needs_ui_criteria(changed),
+                                      ["scope"], "scope", "build")
+            elif outcome == "blocked":
+                escalate_reason = "UI acceptance criteria could not be opened in a local browser: " + "; ".join(
+                    f"{e['ac_id']}: {e['blocked_reason']}" for e in blocked)
+            self.store.update_run(conn, run)
+        if escalate_reason:
+            self.escalate(SYSTEM, run_id, escalate_reason)
+        run = self.store.get_run(run_id)
+        next_step = {
+            "failed": "Fix the failing UI criteria with a test first, push, walk through them again on the local "
+                      "server and call submit_ui_check with the new commit.",
+            "blocked": "Stop. A human must make the app start locally and resume the run; then check the UI "
+                       "criteria again.",
+        }.get(outcome) or self.guidance(run)
+        return {"passed": entry["passed"], "outcome": outcome, "ui_files": changed[:20],
+                "escalated": bool(escalate_reason), "current_stage": run["current_stage"], "status": run["status"],
+                "next_step": next_step}
+
     def submit_review(self, member: Member, run_id: str, checklist: dict[str, bool], findings: list[str],
                       ui_evidence: list[dict[str, str]] | None = None) -> dict:
         required = ("acceptance_criteria_tested", "conventions_followed", "security_ok", "no_secrets")
@@ -1446,35 +1555,60 @@ class Engine:
         ui_evidence = (ui_evidence or [])[:20]
         findings = list(findings) + [
             f"{e['ac_id']}: UI check failed ({e['method']}){': ' + e['note'] if e.get('note') else ''}"
-            for e in ui_evidence if e["result"] == "fail"]
-        passed = all(checklist[k] for k in required) and all(e["result"] == "pass" for e in ui_evidence)
+            for e in ui_evidence if e["result"] == "fail"] + [
+            f"{e['ac_id']}: browser console errors: {'; '.join(e['console_errors'][:3])}"
+            for e in ui_evidence if e.get("console_errors")]
+        reviewed_ok = all(checklist[k] for k in required) and all(e["result"] == "pass" for e in ui_evidence)
         escalate_reason = None
+        ui_blocked = False
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "review_passed")
             spec = current(run["data"], "spec")
-            known = {c["id"] for c in spec["acceptance_criteria"]} if spec else set()
+            criteria = spec["acceptance_criteria"] if spec else []
+            known = {c["id"] for c in criteria}
             unknown = sorted({e["ac_id"] for e in ui_evidence} - known)
             if unknown:
                 raise HarnessError(f"ui_evidence names unknown acceptance criteria: {unknown}. Use ids from the spec.")
-            review = self._append_version(run, "review", {"passed": passed, "checklist": checklist,
-                                                          "findings": findings[:50], "ui_evidence": ui_evidence})
-            event, _ = self._event(conn, run, "review_passed" if passed else "review_failed", member,
-                                   review if passed else {**review, "triage": True})
-            if not passed:
-                sent = run["data"]["review_send_backs"] = run["data"].get("review_send_backs", 0) + 1
-                self._add_triage_item(conn, run, member, "review_failed", event["id"], "; ".join(findings),
-                                      list(REMEDIATION_LEVELS), "code", "review")
-                limit = self.pipeline.remediation.max_review_send_backs
-                if sent > limit:
-                    escalate_reason = (f"The AI review failed {sent} times (limit {limit}). A human must check the "
-                                       "findings; resuming hands them to triage.")
-            self.store.update_run(conn, run)
+            changed_ui = (current(run["data"], "checks") or {}).get("ui_files") or []
+            ui_rule = None
+            if self.pipeline.ui_checks.require_observed and changed_ui and not any(c.get("ui") for c in criteria):
+                ui_rule = _needs_ui_criteria(changed_ui)
+                findings.append(ui_rule)
+            passed = reviewed_ok and not ui_rule
+            blocked = check_ui_evidence(criteria, ui_evidence) if self.pipeline.ui_checks.require_observed else []
+            # A failed review goes to triage anyway; only a review that would pass needs the blocked UI checked.
+            if passed and blocked:
+                ui_blocked = True
+                escalate_reason = "UI acceptance criteria could not be opened in a browser: " + "; ".join(
+                    f"{e['ac_id']}: {e['blocked_reason']}" for e in blocked)
+            else:
+                review = self._append_version(run, "review", {"passed": passed, "checklist": checklist,
+                                                              "findings": findings[:50], "ui_evidence": ui_evidence,
+                                                              "ui_files": changed_ui})
+                event, _ = self._event(conn, run, "review_passed" if passed else "review_failed", member,
+                                       review if passed else {**review, "triage": True})
+                if not passed:
+                    sent = run["data"]["review_send_backs"] = run["data"].get("review_send_backs", 0) + 1
+                    if not reviewed_ok:
+                        self._add_triage_item(conn, run, member, "review_failed", event["id"],
+                                              "; ".join(f for f in findings if f != ui_rule),
+                                              list(REMEDIATION_LEVELS), "code", "review")
+                    if ui_rule:
+                        self._add_triage_item(conn, run, member, "review_failed", event["id"], ui_rule, ["scope"],
+                                              "scope", "review")
+                    limit = self.pipeline.remediation.max_review_send_backs
+                    if sent > limit:
+                        escalate_reason = (f"The AI review failed {sent} times (limit {limit}). A human must check "
+                                           "the findings; resuming hands them to triage.")
+                self.store.update_run(conn, run)
         if escalate_reason:
             self.escalate(SYSTEM, run_id, escalate_reason)
         run = self.store.get_run(run_id)
-        return {"passed": passed, "current_stage": run["current_stage"], "status": run["status"],
-                "next_step": self.guidance(run)}
+        next_step = ("Stop. A human must make the UI reachable (preview build or local start) and resume the run; "
+                     "then check the UI criteria again." if ui_blocked else self.guidance(run))
+        return {"passed": passed and not ui_blocked, "escalated": bool(escalate_reason),
+                "current_stage": run["current_stage"], "status": run["status"], "next_step": next_step}
 
     def record_pull_request(self, member: Member, run_id: str, url: str, number: int) -> dict[str, Any]:
         if not re.match(r"^https://[^\s]+/pull/\d+$", url):

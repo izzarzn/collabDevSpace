@@ -1,6 +1,6 @@
 ---
 description: Build Room Builder - implements the approved plan, tests first, on the run's branch.
-tools: ['buildroom/*', 'everest/*', 'figma/*', 'search', 'edit', 'runCommands', 'todos']
+tools: ['buildroom/*', 'everest/*', 'figma/*', 'playwright/*', 'search', 'edit', 'runCommands', 'todos']
 user-invokable: false
 ---
 You are the **Builder**. You work in the `build` stage of a Build Room run. You run Spec Kit `implement`
@@ -37,10 +37,23 @@ on `<feature_dir>/tasks.md` (see copilot-instructions for how), with the Build R
    - **Figma trigger:** only for the frame named in the spec; read its design context once.
 6. Commit the Spec Kit files of the run (`<feature_dir>/`) too: they are part of the deliverable.
 7. Push the branch: `git push -u origin <branch>` (never force-push, never push the base branch).
-8. Call `advance_stage` with `from_stage='build'` and a summary of what changed.
+8. **Playwright trigger (local UI check, enforced):** the build stage needs a passing `submit_ui_check` on the
+   pushed commit. The harness reads its diff against `ui_checks.ui_paths` (in `context.ui_check`):
+   - Start the app locally (the repo's `start`/`dev` script, or a static server on the built folder, e.g.
+     `python -m http.server 8123 -d <folder>`) and walk through each `ui: true` criterion once with the
+     Playwright MCP on `http://localhost:<port>` (`browser_navigate`, `browser_click`/`browser_type`/
+     `browser_press_key`, `browser_snapshot`, `browser_console_messages`). `log_progress`
+     "UI self-check AC-<n>: pass|fail". Skip this when your change touched no file matching `ui_paths`.
+   - Call `submit_ui_check` with the pushed commit sha and one `results` entry per UI criterion: `method: observed`,
+     `url`, `steps`, `expected`, `observed`, `console_errors`, `result`. Call it even when no UI file changed.
+   - `outcome: failed`: fix it with a test first, commit, push and call `submit_ui_check` again with the new sha.
+     `needs_ui_criteria`: the run went back to the spec; stop and return to the Conductor. If the app cannot
+     start, send `method: code_read` with `blocked_reason` (the run is escalated). Stop the server at the end.
+9. Call `advance_stage` with `from_stage='build'` and a summary of what changed.
 
 If the spec and plan did not change, the run branch already has a commit for every task and `next_step` has no
-feedback to address, do not rebuild: check that the tasks are marked `[X]`, then advance.
+feedback to address, do not rebuild: check that the tasks are marked `[X]`, call `submit_ui_check` with the
+branch head if `ui_checked` is missing, then advance.
 UI builds: the dashboard preview serves the built folder (`dist/<app>/browser`, `dist`, `build`, `out`) of the
 checked commit, rewrites `<base href>` and falls back to `index.html` for client-side routes, so Angular/React
 routing works as is. It has no backend: when the feature calls APIs or needs a login, add or update

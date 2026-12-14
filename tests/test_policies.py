@@ -51,6 +51,11 @@ def test_get_run_exposes_stage_policy(engine, people):
     assert "/speckit.specify" in engine.view(run_id)["next_step"]
 
 
+def test_only_the_build_stage_may_submit_a_ui_check(engine):
+    allowed = [s.id for s in engine.pipeline.stages if "submit_ui_check" in engine.pipeline.allowed_tools(s.id)]
+    assert allowed == ["build"] and "ui_checked" in engine.pipeline.stage("build").requires
+
+
 # ------------------------------------------------------------------ budgets
 def test_tool_budget_escalates_and_resume_resets(engine, people):
     run_id = start(engine, people)

@@ -361,12 +361,35 @@ def project_dev_report(events: list[dict[str, Any]], synthesis_cache: dict[str, 
         out.append("Not run yet.")
     out.append("")
 
+    out += ["## UI check (local, builder)", ""]
+    ui_checks = by_type.get("ui_check_recorded", [])
+    if ui_checks:
+        p = max(ui_checks, key=lambda e: e["seq"]).get("payload") or {}
+        files = p.get("ui_files") or []
+        out.append(f"Commit `{_cell(p.get('sha'))[:12]}`: {_cell(p.get('outcome'))}"
+                   f"{f' ({len(files)} UI file(s))' if files else ''}.")
+        if p.get("results"):
+            out += ["", "| AC | Method | Result | Url | Steps | Expected | Observed | Console errors | Note |",
+                    "|---|---|---|---|---|---|---|---|---|"]
+            out += [f"| {_cell(e.get('ac_id'))} | {_cell(e.get('method'))} | {_cell(e.get('result'))} "
+                    f"| {_cell(e.get('url') or '-')} | {len(e.get('steps') or []) or '-'} "
+                    f"| {_cell(e.get('expected') or '-')} | {_cell(e.get('observed') or '-')} "
+                    f"| {_cell('; '.join(e.get('console_errors') or []) or '-')} "
+                    f"| {_cell(e.get('note') or e.get('blocked_reason') or '-')} |" for e in p["results"]]
+    else:
+        out.append("None recorded.")
+    out.append("")
+
     out += ["## UI evidence (review)", ""]
     reviews = by_type.get("review_passed", []) + by_type.get("review_failed", [])
     evidence = (max(reviews, key=lambda e: e["seq"]).get("payload") or {}).get("ui_evidence", []) if reviews else []
     if evidence:
-        out += ["| AC | Method | Result | Note |", "|---|---|---|---|"]
-        out += [f"| {_cell(e.get('ac_id'))} | {_cell(e.get('method'))} | {_cell(e.get('result'))} | {_cell(e.get('note'))} |"
+        out += ["| AC | Method | Source | Result | Steps | Expected | Observed | Console errors | Note |",
+                "|---|---|---|---|---|---|---|---|---|"]
+        out += [f"| {_cell(e.get('ac_id'))} | {_cell(e.get('method'))} | {_cell(e.get('source') or '-')} "
+                f"| {_cell(e.get('result'))} | {len(e.get('steps') or []) or '-'} | {_cell(e.get('expected') or '-')} "
+                f"| {_cell(e.get('observed') or '-')} | {_cell('; '.join(e.get('console_errors') or []) or '-')} "
+                f"| {_cell(e.get('note') or e.get('blocked_reason') or '-')} |"
                 for e in evidence]
     else:
         out.append("None recorded.")

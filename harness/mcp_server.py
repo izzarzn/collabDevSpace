@@ -22,10 +22,11 @@ from .config import Settings
 from .graph_context import (GraphClient, GraphError, GraphStale, SourceCheck, StdioGraphClient, graph_db, idea_key,
                             retrieve, root_cause)
 from .policy import HarnessError, Member, mask_secrets
-from .repo import SAFE_SHA, detect_profile, sync_workspace, validate_repo_url
+from .preview import PreviewServer
+from .repo import SAFE_SHA, capture_changed_files, detect_profile, sync_workspace, validate_repo_url
 from .run_store import RunStore
 from .scope import AcceptanceCriterion, Analysis, Question, Task
-from .workflow import ACTIVE, MAX_TRIAGE_ITEMS, TRIAGE, WAITING, Engine, versions
+from .workflow import ACTIVE, MAX_TRIAGE_ITEMS, TRIAGE, WAITING, Engine, current, versions
 
 log = logging.getLogger("buildroom.mcp")
 
@@ -48,12 +49,29 @@ class ReviewChecklist(BaseModel):
     no_secrets: bool = Field(description="No credentials, tokens or real personal data in the change")
 
 
+class UiStep(BaseModel):
+    action: Literal["navigate", "click", "type", "press", "select", "check", "hover", "wait"]
+    target: str = Field("", max_length=200, description="URL, element as named in browser_snapshot, or key")
+    value: str = Field("", max_length=200, description="Typed text or chosen option (synthetic data only)")
+
+
 class UiEvidence(BaseModel):
     ac_id: str = Field(max_length=20, description="Acceptance criterion id from the spec, e.g. AC-1")
     method: Literal["observed", "code_read"] = Field(
-        description="observed: walked through in a real browser (Playwright); code_read: judged from code and tests")
+        description="observed: walked through in a real browser (Playwright MCP); code_read: judged from code and "
+                    "tests (a UI criterion then needs blocked_reason)")
     result: Literal["pass", "fail"]
     note: str = Field("", max_length=300, description="What was checked or seen, one line")
+    url: str = Field("", max_length=500, description="observed: page checked, the get_ui_preview link (or a page "
+                                                    "under it), or http://localhost:<port>/... when no preview exists")
+    steps: list[UiStep] = Field(default_factory=list, max_length=20,
+                                description="observed: the browser actions in order")
+    expected: str = Field("", max_length=300, description="What the criterion says the page should show")
+    observed: str = Field("", max_length=300, description="observed: what the page showed (from browser_snapshot)")
+    console_errors: list[Annotated[str, Field(max_length=300)]] = Field(
+        default_factory=list, max_length=10, description="Errors from browser_console_messages, if any")
+    blocked_reason: str = Field("", max_length=300, description="code_read on a UI criterion: why the UI could "
+                                                               "not be opened (escalates the run)")
 
 
 class ScanResult(BaseModel):
@@ -90,6 +108,16 @@ class FeedbackRoute(BaseModel):
         description="scope: acceptance criteria or feature boundaries change (spec); tasks: the plan or tasks "
                     "change, the criteria stay (plan); code: the implementation must change (build)")
     reason: str = Field(min_length=3, max_length=300, description="Why this level, one line")
+
+
+def _masked(value: Any, secrets: list[str]) -> Any:
+    if isinstance(value, str):
+        return mask_secrets(value, secrets)
+    if isinstance(value, list):
+        return [_masked(v, secrets) for v in value]
+    if isinstance(value, dict):
+        return {k: _masked(v, secrets) for k, v in value.items()}
+    return value
 
 
 def _member(ctx: Context) -> Member:
@@ -134,10 +162,12 @@ class _ToolRegistry:
 
 
 def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = None,
-               graph_client: GraphClient | None = None) -> MCPServer:
+               graph_client: GraphClient | None = None, previews: PreviewServer | None = None) -> MCPServer:
     server = MCPServer(name="buildroom", title="Build Room", instructions=INSTRUCTIONS, version="0.1.0")
     mcp = _ToolRegistry(server)
     locks: dict[str, asyncio.Lock] = {}
+    # Shared with the dashboard so links handed to agents are the same ones the preview route serves.
+    previews = previews or (PreviewServer(settings.workspaces_dir) if settings else None)
     # Confirmed feature contexts by (repo, base commit, idea): a rerun of the same idea skips the graph and search.
     # Both stay None without settings (create_mcp is also used only to list the tools).
     feature_cache = JsonCache(settings.cache_dir, "feature_context") if settings else None
@@ -478,16 +508,62 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
                 artifact_ref))
 
     @mcp.tool()
+    async def submit_ui_check(run_id: str, commit_sha: str, ctx: Context,
+                              results: list[UiEvidence] | None = None) -> dict[str, Any]:
+        """Record the Builder's local UI check of a pushed commit; call it after every push, also when no UI file
+        changed. The harness reads the commit's diff: without UI file changes it passes. With them, every ui: true
+        criterion must be walked through with the Playwright MCP on http://localhost:<port> (method observed, url,
+        steps, expected, observed, console_errors, result). A failure keeps the build here; UI changes without
+        ui: true criteria go back to the spec; a code_read with blocked_reason escalates."""
+        member = _member(ctx)
+        owned_run(member, run_id)
+        with policy(member, run_id, "submit_ui_check"):
+            sha = commit_sha.strip().lower()
+            if not SAFE_SHA.match(sha):
+                raise HarnessError(f"Invalid commit sha '{commit_sha}'.")
+            lock = locks.setdefault(run_id, asyncio.Lock())
+            async with lock:
+                run = engine.checks_context(run_id, "ui_checked")
+                dest = settings.workspaces_dir / run_id
+                sha = await anyio.to_thread.run_sync(
+                    sync_workspace, run["repo_url"], dest, run["branch"], settings.git_token, sha)
+                base = run["data"]["repo_profile"].get("base_sha") or f"origin/{run['base_branch']}"
+                changed = await anyio.to_thread.run_sync(capture_changed_files, dest, base, sha)
+            evidence = [_masked(e.model_dump(), settings.secret_values()) for e in results or []]
+            return tracked(run_id, engine.record_ui_check(member, run_id, sha, changed, evidence))
+
+    @mcp.tool()
+    def get_ui_preview(run_id: str, ctx: Context) -> dict[str, Any]:
+        """Link to the UI built from the commit that passed the quality checks (sandboxed, read-only, expires in an
+        hour). Open it with the Playwright MCP to walk through the UI acceptance criteria. When available is false,
+        reason says why: start the app locally instead, or set blocked_reason."""
+        member = _member(ctx)
+        run = owned_run(member, run_id)
+        with policy(member, run_id, "get_ui_preview"):
+            info = previews.info(run, current(run["data"], "checks"))
+            if info.get("available"):
+                base = settings.public_url + info["url"]
+                info = {**info, "url": base + info["entry"], "base_url": base}
+            return tracked(run_id, info)
+
+    @mcp.tool()
     def submit_review(run_id: str, checklist: ReviewChecklist, ctx: Context,
                       findings: list[str] | None = None, ui_evidence: list[UiEvidence] | None = None) -> dict[str, Any]:
         """Record the review result. Any false item, or any failed ui_evidence entry, hands the findings to triage,
         which sends the build back to spec, plan or build. ui_evidence: one entry per UI acceptance criterion you
         checked."""
         member = _member(ctx)
-        owned_run(member, run_id)
+        run = owned_run(member, run_id)
         with policy(member, run_id, "submit_review"):
+            sha = (current(run["data"], "checks") or {}).get("sha")
+            evidence = []
+            for e in ui_evidence or []:
+                item = _masked(e.model_dump(), settings.secret_values())
+                if item["url"]:
+                    item["source"], item["url"] = previews.evidence_url(item["url"], run_id, sha)
+                evidence.append(item)
             return tracked(run_id, engine.submit_review(member, run_id, checklist.model_dump(), findings or [],
-                                                        [e.model_dump() for e in ui_evidence or []]))
+                                                        evidence))
 
     @mcp.tool()
     def route_feedback(run_id: str, triage_id: str,

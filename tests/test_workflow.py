@@ -15,6 +15,9 @@ SPEC_KIT = {"initialized": True, "constitution": True, "agents_md": True,
 PROFILE = {"stack": ["node"], "commands": {}, "spec_kit": SPEC_KIT}
 ANALYSIS_OK = Analysis(critical=0, high=0, constitution_ok=True, summary="Consistent.")
 SCANS = [{"type": "open_source", "status": "completed", "error": ""}, {"type": "code", "status": "completed", "error": ""}]
+OBSERVED = {"method": "observed", "result": "pass", "url": "http://localhost:8123/", "source": "local",
+            "steps": [{"action": "click", "target": "button Show balance", "value": ""}],
+            "expected": "Balances per leave type", "observed": "Annual 12, Sick 4"}
 
 
 def finding(severity="high", id_="CVE-2026-0001", package="lodash", scan="open_source", **extra):
@@ -67,7 +70,7 @@ def route(engine, agent, run_id, *levels, reason="Fits this stage"):
         {"item_id": i["id"], "level": level, "reason": reason} for i, level in zip(items, levels)])
 
 
-def to_gate_plan(engine, people, run_id):
+def to_gate_plan(engine, people, run_id, ui=False):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "intake")
     engine.save_repo_profile(agent, run_id, PROFILE, "abc1234")
@@ -75,7 +78,7 @@ def to_gate_plan(engine, people, run_id):
     assert engine.assess(agent, run_id, CLEAR, [])["decision"] == "proceed"
     engine.advance(agent, run_id, "scope")
     engine.submit_spec(agent, run_id, f"specs/{run_id}/spec.md", [
-        AcceptanceCriterion(id="AC-1", text="Balance is shown per leave type"),
+        AcceptanceCriterion(id="AC-1", text="Balance is shown per leave type", ui=ui),
         AcceptanceCriterion(id="AC-2", text="Zero balance shows a warning"),
     ])
     engine.advance(agent, run_id, "spec")
@@ -361,10 +364,12 @@ def test_review_ui_evidence(engine, people):
 
     with pytest.raises(HarnessError, match="unknown acceptance criteria"):
         engine.submit_review(agent, run_id, REVIEW_OK, [], [{"ac_id": "AC-9", "method": "observed", "result": "pass"}])
+    with pytest.raises(HarnessError, match="Incomplete: AC-1"):
+        engine.submit_review(agent, run_id, REVIEW_OK, [], [{"ac_id": "AC-1", "method": "observed", "result": "pass"}])
 
     result = engine.submit_review(agent, run_id, REVIEW_OK, [], [
-        {"ac_id": "AC-1", "method": "observed", "result": "pass", "note": "Balances shown"},
-        {"ac_id": "AC-2", "method": "observed", "result": "fail", "note": "No warning at zero"},
+        {**OBSERVED, "ac_id": "AC-1", "note": "Balances shown"},
+        {**OBSERVED, "ac_id": "AC-2", "result": "fail", "note": "No warning at zero"},
     ])
     assert result["passed"] is False and result["status"] == "triage"
     route(engine, agent, run_id, "code")
@@ -372,6 +377,162 @@ def test_review_ui_evidence(engine, people):
     review = engine.store.get_run(run_id)["data"]["review"][-1]
     assert review["findings"] == ["AC-2: UI check failed (observed): No warning at zero"]
     assert [e["method"] for e in review["ui_evidence"]] == ["observed", "observed"]
+
+
+def to_review(engine, people, ui=True):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id, ui=ui)
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
+    agent = people["asha_agent"]
+    engine.advance(agent, run_id, "build")
+    engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
+    engine.advance(agent, run_id, "quality")
+    return run_id
+
+
+def test_ui_criteria_need_observed_browser_evidence(engine, people):
+    run_id = to_review(engine, people)
+    agent = people["asha_agent"]
+    with pytest.raises(HarnessError, match="Missing: AC-1"):
+        engine.submit_review(agent, run_id, REVIEW_OK, [])
+    with pytest.raises(HarnessError, match="blocked_reason"):
+        engine.submit_review(agent, run_id, REVIEW_OK, [], [{"ac_id": "AC-1", "method": "code_read", "result": "pass"}])
+    # Non-UI criteria may still be judged from code.
+    result = engine.submit_review(agent, run_id, REVIEW_OK, [], [
+        {**OBSERVED, "ac_id": "AC-1", "console_errors": ["TypeError: x is undefined"]},
+        {"ac_id": "AC-2", "method": "code_read", "result": "pass"},
+    ])
+    assert result["passed"] is True
+    review = current(engine.store.get_run(run_id)["data"], "review")
+    assert review["findings"] == ["AC-1: browser console errors: TypeError: x is undefined"]
+    assert review["ui_evidence"][0]["steps"][0]["action"] == "click"
+
+
+def test_ui_criterion_that_cannot_be_opened_escalates(engine, people):
+    run_id = to_review(engine, people)
+    agent = people["asha_agent"]
+    blocked = {"ac_id": "AC-1", "method": "code_read", "result": "pass", "blocked_reason": "No build folder"}
+    result = engine.submit_review(agent, run_id, REVIEW_OK, [], [blocked])
+    run = engine.store.get_run(run_id)
+    assert result["escalated"] and run["status"] == "escalated" and run["current_stage"] == "review"
+    assert current(run["data"], "review") is None
+    assert "AC-1: No build folder" in engine.store.find_events("run_escalated", run_id)[-1]["payload"]["reason"]
+
+    engine.resume(people["asha"], run_id)
+    assert engine.submit_review(agent, run_id, REVIEW_OK, [], [{**OBSERVED, "ac_id": "AC-1"}])["passed"]
+
+
+def test_failed_ui_check_sends_back_even_when_another_is_blocked(engine, people):
+    run_id = to_review(engine, people)
+    result = engine.submit_review(people["asha_agent"], run_id, REVIEW_OK, [], [
+        {"ac_id": "AC-1", "method": "code_read", "result": "pass", "blocked_reason": "No build folder"},
+        {**OBSERVED, "ac_id": "AC-2", "result": "fail"},
+    ])
+    assert result["status"] == "triage" and not result["escalated"]
+    assert route(engine, people["asha_agent"], run_id, "code")["current_stage"] == "build"
+
+
+def test_ui_evidence_rules_can_be_switched_off(engine, people):
+    engine.pipeline.ui_checks.require_observed = False
+    run_id = to_review(engine, people)
+    result = engine.submit_review(people["asha_agent"], run_id, REVIEW_OK, [],
+                                  [{"ac_id": "AC-1", "method": "observed", "result": "pass"}])
+    assert result["passed"] is True
+
+
+UI_DIFF = [{"status": "M", "path": "web/src/Balance.tsx"}, {"status": "A", "path": "web/src/balance.test.ts"}]
+API_DIFF = [{"status": "M", "path": "api/balance.py"}]
+
+
+def to_build(engine, people, ui=True):
+    engine.pipeline.ui_checks.require_local_check = True
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id, ui=ui)
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
+    return run_id
+
+
+def test_build_needs_a_local_ui_check(engine, people):
+    run_id = to_build(engine, people)
+    agent = people["asha_agent"]
+    with pytest.raises(HarnessError, match="ui_checked"):
+        engine.advance(agent, run_id, "build")
+    assert engine.agent_view(run_id)["context"]["ui_check"]["ui_paths"]
+    result = engine.record_ui_check(agent, run_id, "def5678", API_DIFF, [])
+    assert result["passed"] and result["outcome"] == "no_ui_change" and result["ui_files"] == []
+    engine.advance(agent, run_id, "build")
+
+
+def test_ui_change_needs_a_passing_local_browser_check(engine, people):
+    run_id = to_build(engine, people)
+    agent = people["asha_agent"]
+    with pytest.raises(HarnessError, match="Missing: AC-1"):
+        engine.record_ui_check(agent, run_id, "def5678", UI_DIFF, [])
+    with pytest.raises(HarnessError, match="localhost"):
+        engine.record_ui_check(agent, run_id, "def5678", UI_DIFF,
+                               [{**OBSERVED, "ac_id": "AC-1", "url": "https://example.com/balance"}])
+    failed = engine.record_ui_check(agent, run_id, "def5678", UI_DIFF, [{**OBSERVED, "ac_id": "AC-1", "result": "fail"}])
+    assert failed["outcome"] == "failed" and not failed["passed"] and failed["ui_files"] == ["web/src/Balance.tsx"]
+    assert failed["current_stage"] == "build" and "Fix the failing UI criteria" in failed["next_step"]
+    with pytest.raises(HarnessError, match="ui_checked"):
+        engine.advance(agent, run_id, "build")
+
+    assert engine.record_ui_check(agent, run_id, "def5679", UI_DIFF, [{**OBSERVED, "ac_id": "AC-1"}])["passed"]
+    engine.advance(agent, run_id, "build")
+    checks = engine.store.get_run(run_id)["data"]["ui_check"]
+    assert [c["outcome"] for c in checks] == ["failed", "passed"] and checks[0]["status"] == "superseded"
+    event = engine.store.find_events("ui_check_recorded", run_id)[-1]
+    assert event["payload"]["sha"] == "def5679" and event["payload"]["results"][0]["url"] == OBSERVED["url"]
+
+
+def test_ui_change_without_ui_criteria_goes_back_to_spec(engine, people):
+    run_id = to_build(engine, people, ui=False)
+    result = engine.record_ui_check(people["asha_agent"], run_id, "def5678", UI_DIFF, [])
+    assert result["outcome"] == "needs_ui_criteria" and not result["passed"]
+    assert result["current_stage"] == "spec" and result["status"] == "active"
+    run = engine.store.get_run(run_id)
+    assert "no acceptance criterion has ui: true" in run["data"]["change_requests"][-1]["text"]
+    assert current(run["data"], "ui_check") is None
+
+
+def test_local_ui_check_that_cannot_open_the_app_escalates(engine, people):
+    run_id = to_build(engine, people)
+    blocked = {"ac_id": "AC-1", "method": "code_read", "result": "pass", "blocked_reason": "App needs a VPN"}
+    result = engine.record_ui_check(people["asha_agent"], run_id, "def5678", UI_DIFF, [blocked])
+    assert result["outcome"] == "blocked" and result["escalated"] and result["status"] == "escalated"
+    assert "AC-1: App needs a VPN" in engine.store.find_events("run_escalated", run_id)[-1]["payload"]["reason"]
+
+
+def test_going_back_to_build_needs_a_new_ui_check(engine, people):
+    run_id = to_build(engine, people)
+    agent = people["asha_agent"]
+    engine.record_ui_check(agent, run_id, "def5678", API_DIFF, [])
+    engine.advance(agent, run_id, "build")
+    engine.record_checks(agent, run_id, "def5678", PASS)
+    pass_security(engine, agent, run_id)
+    engine.advance(agent, run_id, "quality")
+    engine.submit_review(agent, run_id, {**REVIEW_OK, "security_ok": False}, ["Unescaped name"],
+                         [{**OBSERVED, "ac_id": "AC-1"}])
+    assert route(engine, agent, run_id, "code")["current_stage"] == "build"
+    assert "ui_checked" in engine.agent_view(run_id)["missing_requirements"]
+
+
+def test_review_fails_when_ui_files_changed_without_ui_criteria(engine, people):
+    run_id = start(engine, people)
+    to_gate_plan(engine, people, run_id, ui=False)
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
+    agent = people["asha_agent"]
+    engine.advance(agent, run_id, "build")
+    engine.record_checks(agent, run_id, "def5678", {**PASS, "changed_files": UI_DIFF})
+    pass_security(engine, agent, run_id)
+    engine.advance(agent, run_id, "quality")
+    assert engine.agent_view(run_id)["context"]["ui_changes"] == ["web/src/Balance.tsx"]
+
+    result = engine.submit_review(agent, run_id, REVIEW_OK, [])
+    assert not result["passed"] and result["current_stage"] == "spec" and result["status"] == "active"
+    review = engine.store.get_run(run_id)["data"]["review"][-1]
+    assert review["ui_files"] == ["web/src/Balance.tsx"] and "ui: true" in review["findings"][-1]
 
 
 def test_check_events_are_recorded(engine, people):
@@ -560,7 +721,7 @@ def test_agent_view_returns_only_what_the_stage_needs(engine, people):
 
     stage = engine.agent_view(run_id)
     assert stage["run"]["current_stage"] == "build" and stage["current_agent"] == "builder"
-    assert set(stage["context"]) == {"spec", "plan"}  # no conventions/commands recorded in this test
+    assert set(stage["context"]) == {"spec", "plan", "ui_check"}  # no conventions/commands recorded in this test
     assert "approvals" not in stage and "limits" not in stage and "data" not in stage["run"]
 
     status = engine.agent_view(run_id, "status")

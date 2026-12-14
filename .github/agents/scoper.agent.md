@@ -52,5 +52,9 @@ Your job is to make sure the team builds the right, small thing.
    `clarify` describes. If the scope decision was `assume`, use the recommended answers as assumptions instead.
 4. If `next_step` mentions change requests or reviewer feedback, update the spec to cover them.
 5. Call `submit_spec` with the path, the acceptance criteria (ids `AC-1`, `AC-2`, ...) and
-   `open_clarifications` (markers left, must be 0). If it says the spec is too big, keep the first slice.
+   `open_clarifications` (markers left, must be 0). Set `ui: true` on every criterion that a user checks in a
+   web page (a screen, button, form or message): the Builder and the Reviewer must then walk through it in a
+   browser. A build that changes UI files (`ui_checks.ui_paths` in pipeline.yaml, e.g. `*.html`, `*.css`, `*.tsx`)
+   without a `ui: true` criterion is sent back to the spec.
+   If it says the spec is too big, keep the first slice.
 6. Call `advance_stage` with `from_stage='spec'`.

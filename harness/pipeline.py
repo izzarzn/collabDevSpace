@@ -9,8 +9,8 @@ import yaml
 from pydantic import BaseModel, Field, model_validator
 
 Requirement = Literal[
-    "repo_profile", "spec_kit", "scope_ready", "spec", "plan", "checks_passed", "security_passed", "review_passed",
-    "pull_request",
+    "repo_profile", "spec_kit", "scope_ready", "spec", "plan", "ui_checked", "checks_passed", "security_passed",
+    "review_passed", "pull_request",
 ]
 Permission = Literal[
     "view", "comment", "start_run", "request_change", "resume_run", "approve_gate", "approve_release"
@@ -22,7 +22,7 @@ HARNESS_TOOLS = (
     "submit_spec", "submit_plan", "advance_stage", "wait_for_approval", "run_quality_checks", "submit_security_scan",
     "submit_review", "record_pull_request", "log_progress", "escalate", "retrieve_feature_context",
     "save_feature_context", "route_feedback",
-    "wait_for_work",
+    "wait_for_work", "get_ui_preview", "submit_ui_check",
 )
 # Allowed only while a run is in triage, never in a stage.
 TRIAGE_TOOL = "route_feedback"
@@ -79,6 +79,17 @@ class SecurityRules(BaseModel):
     max_rounds: int = Field(3, ge=0)
 
 
+class UiCheckRules(BaseModel):
+    """Browser evidence (Playwright MCP): the Builder's local check (submit_ui_check) and the Reviewer's (submit_review)."""
+    # Every UI acceptance criterion needs observed evidence; one that cannot be opened escalates the run.
+    require_observed: bool = True
+    # The build stage needs a passing submit_ui_check (ui_checked requirement).
+    require_local_check: bool = True
+    # Changed files that count as a UI change (case-insensitive fnmatch; '*' also matches '/').
+    ui_paths: list[str] = Field(default_factory=lambda: [
+        "*.html", "*.htm", "*.css", "*.scss", "*.sass", "*.less", "*.jsx", "*.tsx", "*.vue", "*.svelte"])
+
+
 class SddRules(BaseModel):
     """Spec-Driven Development (GitHub Spec Kit) rules."""
     require_spec_kit: bool = True
@@ -129,6 +140,7 @@ class Pipeline(BaseModel):
     scope: ScopeRules = ScopeRules()
     checks: CheckRules = CheckRules()
     security: SecurityRules = SecurityRules()
+    ui_checks: UiCheckRules = UiCheckRules()
     sdd: SddRules | None = None
     policies: PolicyRules = PolicyRules()
     agents: dict[str, AgentPolicy] = Field(default_factory=dict)

@@ -25,6 +25,7 @@ const DESCRIBE: Record<string, (p: Record<string, any>) => string> = {
   checks_started: (p) => `checks started (attempt ${p.attempt ?? "?"}): ${(p.checks ?? []).map((c: { name: string; command: string | null }) => c.command ? check(c.name) : `${check(c.name)} (not detected)`).join(", ")}`,
   check_step: (p) => `check ${check(p.name)}: ${words(p.status)}${p.reason ? ` (${words(p.reason)})` : ""}${p.duration_s ? ` in ${Number(p.duration_s).toFixed(1)}s` : ""}`,
   checks_completed: (p) => `checks ${p.passed ? "passed" : "failed"} (attempt ${p.attempt})`,
+  ui_check_recorded: (p) => `local UI check: ${String(p.outcome ?? "").replace(/_/g, " ")}${p.ui_files?.length ? ` (${p.ui_files.length} UI file(s))` : ""}`,
   security_baseline_recorded: (p) => `KODEM baseline: ${p.counts?.critical ?? 0} critical, ${p.counts?.high ?? 0} high`,
   security_passed: () => "KODEM scan passed (no new blocking findings)",
   security_failed: (p) => `KODEM scan failed: ${(p.blocking ?? []).length} new blocking finding(s)`,
