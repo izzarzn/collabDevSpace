@@ -589,7 +589,7 @@ function UiPreview({ runId, sha }: { runId: string; sha: string | undefined }) {
       <div className="br-stage__toolbar">
         {p.pages.length > 1 && (
           <div className="br-stage__toolbar-select">
-            <Dropdown id="preview-page" label="Page" options={options} value={options.find((o) => o.id === shown)} hideClearButton
+            <Dropdown id="preview-page" label={p.scoped ? "Changed pages" : "Page"} options={options} value={options.find((o) => o.id === shown)} hideClearButton
               noResultsText="No pages" onChange={(item) => item && setPage(item.id)} />
           </div>
         )}

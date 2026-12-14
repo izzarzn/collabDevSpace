@@ -86,6 +86,81 @@ def test_refuses_traversal_dotfiles_and_missing_assets(angular_ws):
         server.file("unknown-token", "index.html")
 
 
+def commit(ws: Path, message: str) -> str:
+    git(ws, "add", "-A")
+    git(ws, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", message)
+    return git(ws, "rev-parse", "HEAD")
+
+
+def run_on(ws: Path, base: str) -> dict:
+    return {"id": ws.name, "base_branch": "main", "data": {"repo_profile": {"base_sha": base}}}
+
+
+@pytest.fixture
+def apps_ws(tmp_path):
+    """Two static apps and a root page, committed as the base of a build."""
+    ws = tmp_path / "br-3"
+    ws.mkdir()
+    (ws / "index.html").write_text("<html><head></head><body>root</body></html>")
+    for app in ("home-dashboard", "leave-calendar"):
+        (ws / app).mkdir()
+        (ws / app / "index.html").write_text(f"<html><head></head><body>{app}</body></html>")
+        (ws / app / "styles.css").write_text("body{}")
+    (ws / "README.md").write_text("demo")
+    git(ws, "init", "-q")
+    return ws, commit(ws, "base")
+
+
+def test_only_pages_changed_by_the_build_are_listed(apps_ws):
+    ws, base = apps_ws
+    (ws / "leave-calendar" / "styles.css").write_text("body{color:red}")
+    (ws / "README.md").write_text("changed")
+    sha = commit(ws, "build")
+    server = PreviewServer(ws.parent)
+    info = server.info(run_on(ws, base), {"sha": sha, "passed": True})
+    assert info["pages"] == ["leave-calendar/index.html"]
+    assert info["entry"] == "leave-calendar/index.html" and info["scoped"] is True
+    token = info["url"].split("/")[2]
+    assert b"home-dashboard" in server.file(token, "home-dashboard/index.html")[0]  # hidden, not blocked
+
+
+def test_no_preview_when_the_build_changed_no_page(apps_ws):
+    ws, base = apps_ws
+    (ws / "README.md").write_text("changed")
+    (ws / "tests").mkdir()
+    (ws / "tests" / "app.test.js").write_text("test")
+    sha = commit(ws, "docs and tests")
+    info = PreviewServer(ws.parent).info(run_on(ws, base), {"sha": sha, "passed": True})
+    assert not info["available"]
+    assert "did not change any UI pages" in info["reason"] and "only_routes" not in info["reason"]
+
+
+def test_all_pages_when_the_diff_cannot_be_read(apps_ws):
+    ws, _ = apps_ws
+    (ws / "leave-calendar" / "styles.css").write_text("body{color:red}")
+    sha = commit(ws, "build")
+    info = PreviewServer(ws.parent).info(run_on(ws, "0" * 40), {"sha": sha, "passed": True})
+    assert info["available"] and info["scoped"] is False
+    assert info["pages"] == ["home-dashboard/index.html", "index.html", "leave-calendar/index.html"]
+
+
+def test_only_routes_lists_just_the_routes(angular_ws):
+    ws, base = angular_ws
+    config = json.loads((ws / ".buildroom" / "preview.json").read_text())
+    (ws / ".buildroom" / "preview.json").write_text(json.dumps({**config, "only_routes": True}))
+    sha = commit(ws, "only routes")
+    info = PreviewServer(ws.parent).info(run_on(ws, base), {"sha": sha, "passed": True})
+    assert info["pages"] == ["dashboard"] and info["entry"] == "dashboard" and info["scoped"] is True
+
+
+def test_built_app_without_only_routes_has_no_preview(angular_ws):
+    ws, base = angular_ws
+    (ws / "src" / "index.html").write_text("<html>source changed</html>")
+    sha = commit(ws, "source change")
+    info = PreviewServer(ws.parent).info(run_on(ws, base), {"sha": sha, "passed": True})
+    assert not info["available"] and "only_routes" in info["reason"]
+
+
 def test_not_available_without_passed_checks_or_after_commit_moves(angular_ws):
     ws, sha = angular_ws
     server = PreviewServer(ws.parent)

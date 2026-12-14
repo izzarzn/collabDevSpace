@@ -245,6 +245,8 @@ export interface PreviewInfo {
   url?: string;
   expires_in?: number;
   mocks?: number;
+  /** Pages are limited to the ones this build changed. */
+  scoped?: boolean;
 }
 
 export interface Approval {
