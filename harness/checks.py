@@ -168,9 +168,10 @@ def quality_config_changes(changed_files: list[dict[str, str]]) -> list[str]:
 
 def run_checks(workdir: Path, profile: dict[str, Any], rules: CheckRules, secrets: list[str],
                capture: Capture | None = None, scanned_commands: Collection[str] | None = None,
-               on_event: EventSink | None = None) -> dict[str, Any]:
+               on_event: EventSink | None = None, should_stop: Callable[[], bool] | None = None) -> dict[str, Any]:
     """Run install and the planned checks. `scanned_commands` are the check names the repo scan detected;
-    `on_event(type, payload)` receives `checks_started` and one `check_step` per finished step."""
+    `on_event(type, payload)` receives `checks_started` and one `check_step` per finished step.
+    `should_stop()` is asked before each step; when it returns True the attempt ends with `stopped`."""
     results: list[dict[str, Any]] = []
     changed_files: list[dict[str, str]] = []
     artifact_refs: list[str] = []
@@ -184,6 +185,17 @@ def run_checks(workdir: Path, profile: dict[str, Any], rules: CheckRules, secret
                 on_event(kind, payload)
             except Exception:  # reporting must never change the check outcome
                 log.exception("Could not record %s for %s", kind, label)
+
+    stopped = False
+
+    def stop() -> bool:
+        nonlocal stopped
+        if not stopped and should_stop is not None:
+            try:
+                stopped = bool(should_stop())
+            except Exception:  # a failing status lookup must not end the attempt
+                log.exception("Could not check whether %s should stop", label)
+        return stopped
 
     log.info("Checks started for %s: %s", label, ", ".join(
         f"{p['name']}[{p['policy']}{'' if p['argv'] else ', not detected'}]" for p in planned))
@@ -217,14 +229,18 @@ def run_checks(workdir: Path, profile: dict[str, Any], rules: CheckRules, secret
                  result.get("exit_code"), result.get("duration_s") or 0.0)
         emit("check_step", {k: result[k] for k in STEP_KEYS if result.get(k) is not None})
 
-    install = _install_if_needed(workdir, profile, rules, secrets)
+    install = None if stop() else _install_if_needed(workdir, profile, rules, secrets)
     if install:
         finish({**install, "policy": REQUIRED})
 
-    if install and install["status"] in ("failed", "error"):
+    if stopped:
+        passed, summary = False, "Stopped: the run was paused or terminated."
+    elif install and install["status"] in ("failed", "error"):
         passed, summary = False, "Dependency install failed."
     else:
         for step in planned:
+            if stop():
+                break
             name, policy, argv = step["name"], step["policy"], step["argv"]
             if not argv:
                 finish(_not_run(name, policy, scanned_commands))
@@ -238,11 +254,14 @@ def run_checks(workdir: Path, profile: dict[str, Any], rules: CheckRules, secret
         passed = not failed
         summary = ("All checks passed." if passed else f"Failed: {', '.join(failed)}.") \
             + (f" Not run: {', '.join(not_run)}." if not_run else "")
+        if stopped:
+            passed, summary = False, "Stopped: the run was paused or terminated."
     log.info("Checks finished for %s: %s", label, summary)
 
     test_result = next((r for r in results if r["name"] == "test"), None)
     return {
         "passed": passed,
+        **({"stopped": True} if stopped else {}),
         "results": results,
         "summary": summary,
         "attempt": capture.attempt if capture else None,

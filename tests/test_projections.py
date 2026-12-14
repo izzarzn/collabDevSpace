@@ -480,6 +480,50 @@ def test_development_step_records_build_versions():
     assert dev["triggered_by"] == "review_failed#5" and dev["summary"] == "Fixed review findings"
 
 
+def test_triage_projection_supersedes_the_build_only_when_the_run_moves():
+    steps = [("run_started", "intake", {}), ("stage_started", "build", {}),
+             ("stage_completed", "build", {"summary": "Built"}), ("stage_started", "quality", {}),
+             ("change_requested", "quality", {"text": "Round the corners", "triage": True}),
+             ("triage_started", "quality", {"triage_id": "tri-1"})]
+    events = [{**raw_event("br-1", t, s, p), "seq": i} for i, (t, s, p) in enumerate(steps, 1)]
+    manifest_ = views.project_ui_manifest(events)
+    assert manifest_["status"] == "triage" and manifest_["steps"][1]["entries"][0]["status"] == "active"
+    assert manifest_["feedback"][0]["text"] == "Round the corners"
+
+    routed = [("feedback_routed", "quality", {"triage_id": "tri-1", "moved_to": "build", "status": "active",
+                                              "routed_by": "agent", "routes": [{"source": "change_requested",
+                                                                                "back_to": "build",
+                                                                                "reason": "Styling only"}]}),
+              ("stage_started", "build", {}), ("stage_completed", "build", {"summary": "Rounded"})]
+    events += [{**raw_event("br-1", t, s, p), "seq": i} for i, (t, s, p) in enumerate(routed, len(events) + 1)]
+    manifest_ = views.project_ui_manifest(events)
+    dev = manifest_["steps"][1]
+    assert manifest_["status"] == "active"
+    assert [(e["status"], e["triggered_by"]) for e in dev["entries"]] == [
+        ("superseded", "initial"), ("active", "feedback_routed#7")]
+    assert "Triage (agent) routed the feedback: change_requested -> build (Styling only)" in \
+        views.synthesize_dev_rationale(events)
+
+
+def test_triage_and_escalation_status_survive_gate_and_feedback_events():
+    def status_after(*steps):
+        events = [{**raw_event("br-1", t, "gate_plan", p), "seq": i} for i, (t, p) in enumerate(steps, 1)]
+        return views.project_ui_manifest(events)["status"]
+
+    start = [("run_started", {}), ("approval_requested", {}), ("change_requested", {"triage": True}),
+             ("triage_started", {"triage_id": "tri-1"})]
+    assert status_after(*start) == "triage"
+    assert status_after(*start, ("approval_rejected", {"triage": True})) == "triage"
+    assert status_after(*start, ("approval_approved", {}), ("approval_requested", {})) == "triage"
+    escalated = [*start, ("run_escalated", {"reason": "Stuck"})]
+    assert status_after(*escalated, ("change_requested", {"triage": True})) == "escalated"
+    assert status_after(*escalated, ("approval_approved", {}), ("stage_started", {})) == "escalated"
+    assert status_after(*escalated, ("run_resumed", {"note": "", "status": "triage"})) == "triage"
+    assert status_after(*escalated, ("run_resumed", {"note": ""})) == "active"  # events from before the fix
+    assert status_after(*escalated, ("feedback_routed", {"status": "escalated", "moved_to": "build"}),
+                        ("stage_started", {})) == "escalated"
+
+
 def test_security_scan_projection():
     blocking = {"scan": "open_source", "severity": "high", "id": "CVE-2026-0001", "package": "lodash",
                 "version": "4.17.0", "fixed_version": "4.17.21"}

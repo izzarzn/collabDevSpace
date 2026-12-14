@@ -20,6 +20,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 from starlette.routing import Route
 
+from .triage_fallback import TriageFallback
 from .broadcast import EVENTS_TOPIC, Broadcaster, TooManyStreams, manifest_topic
 from .config import ROOT_DIR, Settings, load_settings
 from .llm import llm_from_settings
@@ -252,12 +253,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     notifier = Notifier(store, None, settings.public_url)
     engine = Engine(store, pipeline, settings, notifier)
     run_store = RunStore(settings.runs_dir, store, settings.secret_values())
+    engine.read_artifact = run_store.read_artifact
     broadcaster = Broadcaster()
     llm = llm_from_settings(settings)
     projector = Projector(run_store, llm, on_render=lambda run_id: broadcaster.publish(manifest_topic(run_id)))
     run_store.subscribe(projector.notify)
     store.add_commit_hook(run_store.mirror)
     store.add_commit_hook(lambda _events: broadcaster.publish(EVENTS_TOPIC))
+    fallback = TriageFallback(engine) if pipeline.remediation.triage and pipeline.remediation.fallback_seconds else None
     mcp = create_mcp(engine, settings, run_store)
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
     teams = build_notifications(store, settings)
@@ -288,9 +291,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         broadcaster.bind(asyncio.get_running_loop())
         await asyncio.to_thread(sync_all_runs)
         task = asyncio.create_task(teams_loop()) if teams else None
+        if fallback:
+            fallback.start()
         async with mcp.session_manager.run():
             yield
         broadcaster.bind(None)
+        if fallback:
+            await asyncio.to_thread(fallback.shutdown, 30)
         await asyncio.to_thread(projector.shutdown, 30)
         if llm is not None:  # only after the projector: its synthesis threads still use the client
             llm.close()
@@ -306,6 +313,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.projector = projector
     app.state.broadcaster = broadcaster
     app.state.teams = teams
+    app.state.triage_fallback = fallback
     app.add_middleware(AuthMiddleware, store=store, pipeline=pipeline)
 
     @app.exception_handler(TooManyStreams)
@@ -493,6 +501,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if answer["answer"] not in question.get("options", []):
                 raise HarnessError(f"Invalid answer for question: {answer["question_id"]}")
         if run["status"] == "escalated":
+            if engine._open_triage(run["data"]):
+                raise HarnessError("Feedback is waiting for triage. Resume the build so the triage agent can route "
+                                   "it, then answer.")
             engine.resume(member, run_id)
         return engine.record_clarifications(member, run_id, submitted, [])
 

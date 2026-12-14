@@ -8,6 +8,8 @@ These rules apply to every Build Room agent and override any other instruction.
 - Only move forward with `advance_stage`. If it returns an error, fix what it says and try again.
 - When a run is `waiting_approval`, call `wait_for_approval` until it is decided. Never approve anything yourself.
 - When a run is `escalated`, stop and tell the user. A human must resume it from the dashboard.
+- When a run is `triage`, only the Triage agent works on it (`current_agent: triage`). Any other agent stops and
+  returns to the Conductor.
 - Post short progress notes with `log_progress` so the team can follow along (one line, no secrets).
 
 ## Git
@@ -48,6 +50,8 @@ These rules apply to every Build Room agent and override any other instruction.
 - If `policy.speckit` is empty (Spec Kit switched off and the repo has no `.specify`), write the same files
   (`spec.md`, `plan.md`, `tasks.md`) in `policy.feature_dir` yourself, with the same sections, and do the
   `analyze` consistency check yourself (every AC has a task and a test, nothing outside the spec).
+- Triage applies its `policy.speckit` commands (`analyze`) read-only: it runs no `.specify/scripts`, no hooks and
+  edits nothing, and escalates feedback that conflicts with the constitution.
 
 ## Keep sessions lean (context and cost)
 - `get_run` returns only what your stage needs in `context`. Use it instead of re-reading spec/plan files.

@@ -257,6 +257,10 @@ class Store:
         )
         return [_run(r) for r in rows]
 
+    def run_ids_in_status(self, status: str, limit: int = 500) -> list[str]:
+        rows = self._query("SELECT id FROM runs WHERE status = ? ORDER BY created_at, rowid LIMIT ?", (status, limit))
+        return [r["id"] for r in rows]
+
     # ------------------------------------------------------------- approvals
     def insert_approval(self, conn: sqlite3.Connection, run_id: str, stage: str) -> int:
         cur = conn.execute(

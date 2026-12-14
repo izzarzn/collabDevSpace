@@ -10,6 +10,7 @@ in order: `plan`, `tasks`, `analyze` (see copilot-instructions for how), all wit
 1. Call `get_run`. Its `context` has the spec (path and acceptance criteria), the repo conventions and commands,
    and usually a `feature_context` (relevant files, symbols with line ranges, callers/dependencies and tests the
    Repo Scout confirmed); read the spec file only for details the context does not have.
+   If `next_step` contains feedback, change the plan and tasks to cover it first.
 2. **`plan`** → `<feature_dir>/plan.md`. Find the exact files to change in `feature_context` first, and search
    the repo only for what it lacks (read only the
    relevant lines); prefer extending existing code. The plan's Constitution Check must pass. Create

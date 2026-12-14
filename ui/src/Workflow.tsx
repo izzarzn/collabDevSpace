@@ -140,6 +140,7 @@ function subStatus(view: RunView, stage: StageView): StepStatus {
   if (view.run.status === "waiting_approval") return "waitingForApproval";
   if (view.run.status === "escalated") return "needsHelp";
   if (view.run.status === "paused") return "paused";
+  if (view.run.status === "cancelled") return "terminated";
   return "inProgress";
 }
 

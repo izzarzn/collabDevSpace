@@ -48,6 +48,7 @@ export function stageState(view: RunView, stage: StageView): StageState {
     case "escalated": return { label: "Needs help", tone: "error" };
     case "paused": return { label: "Paused", tone: "neutral" };
     case "cancelled": return { label: "Terminated", tone: "neutral" };
+    case "triage": return { label: "Routing feedback", tone: "info" };
     default: return { label: "In progress", tone: "info" };
   }
 }
@@ -304,9 +305,19 @@ function PlanPanel({ view }: { view: RunView }) {
             </Box>
           )}
           <Box title="Plan file"><code>{selected.path}</code></Box>
+          <FeedbackBox view={view} stage="plan" />
         </div>
       )}
     </>
+  );
+}
+
+function FeedbackBox({ view, stage }: { view: RunView; stage: string }) {
+  const feedback = (view.run.data.feedback ?? []).filter((f) => f.back_to === stage);
+  return (
+    <Box title="Feedback to address">
+      {feedback.length ? <ul className="br-plain-list">{feedback.map((f, i) => <li key={i}>{f.comment ?? "(no comment)"} <Badge tone={f.addressed ? "success" : "warning"} label={f.addressed ? "Addressed" : "Open"} /></li>)}</ul> : <Muted>None.</Muted>}
+    </Box>
   );
 }
 
@@ -340,7 +351,6 @@ function GatePanel({ view, stage, me }: { view: RunView; stage: StageView; me: M
 
 function BuildPanel({ view }: { view: RunView }) {
   const notes = view.events.filter((e) => e.stage === "build" && (e.type === "agent_note" || e.type === "stage_completed"));
-  const feedback = (view.run.data.feedback ?? []).filter((f) => f.back_to === "build");
   const lastChecks = view.events.filter((e) => e.type === "checks_completed").pop();
   const files: { status: string; path: string }[] = lastChecks?.payload.changed_files ?? [];
   return (
@@ -348,9 +358,7 @@ function BuildPanel({ view }: { view: RunView }) {
       <Box title="Builder notes" wide>
         {notes.length ? <ul className="br-notes">{notes.map((e) => <li key={e.id}><span>{String(e.payload.message ?? e.payload.summary ?? "Stage completed")}</span><small className="evrCaptionText">{formatDate(e.created_at)} · {e.actor}</small></li>)}</ul> : <Muted>No notes from the builder yet.</Muted>}
       </Box>
-      <Box title="Feedback to address">
-        {feedback.length ? <ul className="br-plain-list">{feedback.map((f, i) => <li key={i}>{f.comment ?? "(no comment)"} <Badge tone={f.addressed ? "success" : "warning"} label={f.addressed ? "Addressed" : "Open"} /></li>)}</ul> : <Muted>None.</Muted>}
-      </Box>
+      <FeedbackBox view={view} stage="build" />
       <Box title={`Changed files (${files.length})`}>
         {files.length ? <ul className="br-changed-files">{files.map((f) => <li key={f.path}><Badge tone={f.status === "A" ? "success" : f.status === "D" ? "error" : "info"} label={FILE_STATUS[f.status.charAt(0)] ?? f.status} /><code>{f.path}</code></li>)}</ul> : <Muted>Appears after the first quality check.</Muted>}
       </Box>
@@ -610,6 +618,11 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
   const permission = pending.stage === "gate_release" ? "approve_release" : "approve_gate";
   const isOwner = view.run.owner === me.name;
   const allowed = me.permissions.includes(permission) && isOwner;
+  const triaging = view.run.data.triages?.slice(-1)[0]?.status === "pending";
+  const paused = view.run.status === "paused";
+  const escalated = view.run.status === "escalated";
+  const finalGate = view.stages[view.stages.length - 2]?.id === pending.stage;
+  const releaseBlocked = finalGate && (triaging || escalated);
   const { spec, plan, checks } = view.current;
   const checkedSha = versionsOf(view.run.data.checks).filter((c) => c.status === "active" && c.passed).pop()?.sha;
 
@@ -626,7 +639,7 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
       )}
       {stage?.preview && (
         <>
-          <p className="evrBodyText2">Try the built UI. Approve to raise the pull request, or reject with what to change: the build runs again with your comments.</p>
+          <p className="evrBodyText2">Try the built UI. Approve to raise the pull request, or send it back with what to change: Build Room routes your comments to the spec, the plan or the build.</p>
           <UiPreview runId={view.run.id} sha={checkedSha} />
         </>
       )}
@@ -634,10 +647,17 @@ export function ApprovalCard({ view, me }: { view: RunView; me: Me }) {
         <>
           <TextArea id="approval-comment" label="Comment" value={comment} onChange={setComment} charLimit={2000}
             helpText={stage?.preview ? "Required when you reject: describe the changes you want." : "Required when you reject."} />
+          {paused && <InlineAlert tone="info">The build is paused. Resume it before deciding this approval.</InlineAlert>}
+          {escalated && <InlineAlert tone="info">{finalGate
+            ? "The build is escalated. Resume it before approving the release."
+            : "Your decision is recorded; the build stays escalated until it is resumed."}</InlineAlert>}
+          {triaging && !escalated && <InlineAlert tone="info">{finalGate
+            ? "New feedback is being routed. Send it back now, or approve the release once the feedback has been routed."
+            : "New feedback is being routed. Approving keeps it for the next stages; sending back adds your comment to it."}</InlineAlert>}
           {decide.isError && <InlineAlert tone="error" onDismiss={() => decide.reset()}>{(decide.error as Error).message}</InlineAlert>}
           <div className="br-inline-actions">
-            <Button id="approval-approve" variant="primary" startIcon="check" label={stage?.preview ? "Approve and raise PR" : "Approve"} disabled={decide.isPending} onClick={() => decide.mutate("approve")} />
-            <Button id="approval-reject" variant="secondaryNeutral" startIcon="x" label={stage?.preview ? "Request changes" : "Reject"} disabled={decide.isPending || !comment.trim()} onClick={() => decide.mutate("reject")} />
+            <Button id="approval-approve" variant="primary" startIcon="check" label={stage?.preview ? "Approve and raise PR" : "Approve"} disabled={paused || releaseBlocked || decide.isPending} onClick={() => decide.mutate("approve")} />
+            <Button id="approval-reject" variant="secondaryNeutral" startIcon="x" label={stage?.preview ? "Send back" : "Reject"} disabled={paused || decide.isPending || !comment.trim()} onClick={() => decide.mutate("reject")} />
           </div>
         </>
       ) : (

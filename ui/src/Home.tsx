@@ -285,11 +285,12 @@ function BuildHistory() {
   }, [pipeline.data]);
 
   const list = runs.data ?? [];
-  const count = (s: "all" | RunStatus) => (s === "all" ? list.length : list.filter((r) => r.status === s).length);
+  const tabOf = (r: { status: RunStatus }) => (r.status === "triage" ? "active" : r.status);
+  const count = (s: "all" | RunStatus) => (s === "all" ? list.length : list.filter((r) => tabOf(r) === s).length);
   const myCount = list.filter((r) => r.owner === me.data?.name).length;
   const filtered = list.filter((r) => {
     const text = `${r.title} ${r.id} ${r.owner} ${r.jira.join(" ")}`.toLowerCase();
-    return (!query || text.includes(query.toLowerCase())) && (tab === "all" || r.status === tab) && (!mine || r.owner === me.data?.name);
+    return (!query || text.includes(query.toLowerCase())) && (tab === "all" || tabOf(r) === tab) && (!mine || r.owner === me.data?.name);
   });
 
   return (

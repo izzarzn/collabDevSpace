@@ -6,7 +6,7 @@ from dataclasses import replace
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from test_workflow import ANALYSIS_OK, PASS, REVIEW_OK, pass_preview_gate, pass_security, start, to_gate_plan
+from test_workflow import ANALYSIS_OK, PASS, REVIEW_OK, pass_preview_gate, pass_security, route, start, to_gate_plan
 
 from harness.api import create_app
 from harness.config import load_settings
@@ -39,6 +39,8 @@ def build_and_review(engine, agent, run_id, findings=()):
     engine.advance(agent, run_id, "quality")
     ok = dict(REVIEW_OK, acceptance_criteria_tested=not findings)
     engine.submit_review(agent, run_id, ok, list(findings))
+    if findings:
+        route(engine, agent, run_id, "code")
 
 
 def test_task_started_on_new_build_and_task_completed_on_pull_request(engine, people):

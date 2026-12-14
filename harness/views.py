@@ -38,15 +38,24 @@ CHECK_PROGRESS = {"checks_started", "check_step"}
 RUN_STATUS = {
     "run_started": "active", "approval_requested": "waiting_approval", "approval_approved": "active",
     "approval_rejected": "active", "change_requested": "active", "run_escalated": "escalated",
-    "run_resumed": "active", "run_completed": "completed", "run_cancelled": "cancelled", "run_paused": "paused",
+    "run_resumed": "active", "run_completed": "completed", "run_cancelled": "cancelled", "run_paused": "paused", "triage_started": "triage",
 }
 SYNTHESIS_PENDING = "Synthesis in progress..."
+# Statuses that only an explicit event (routing, resume, pause, terminate...) ends; gate and feedback
+# events that happen meanwhile leave them unchanged.
+STICKY_STATUSES = {"triage", "escalated", "paused"}
+SOFT_EVENTS = {"approval_requested", "approval_approved", "approval_rejected", "change_requested"}
 
 
 def _status_after(event: dict[str, Any], status: str) -> str:
-    if event.get("type") == "run_unpaused":
+    etype = event.get("type", "")
+    if etype in ("run_unpaused", "run_resumed"):
         return (event.get("payload") or {}).get("status") or "active"
-    return RUN_STATUS.get(event.get("type", ""), status)
+    if etype == "feedback_routed":
+        return (event.get("payload") or {}).get("status", status)
+    if etype in SOFT_EVENTS and status in STICKY_STATUSES:
+        return status
+    return RUN_STATUS.get(etype, status)
 
 
 def _one_line(value: Any, limit: int = 300) -> str:
@@ -131,15 +140,20 @@ def project_ui_manifest(events: list[dict[str, Any]]) -> dict[str, Any]:
         if etype == "run_started":
             run.update({k: payload.get(k, "") for k in ("title", "idea", "branch", "repo_url")})
         elif etype in BACK_TRIGGERS:
-            pending_trigger = build_trigger = f"{etype}#{seq}"
-            # Every back trigger returns to build or earlier, so the current build must be redone.
-            for prior in steps["Development"]["entries"]:
-                if prior["status"] == "active":
-                    prior.update(status="superseded", superseded_by=build_trigger)
+            if not payload.get("triage"):  # before triage existed every back trigger returned to build or earlier
+                pending_trigger = build_trigger = f"{etype}#{seq}"
+                for prior in steps["Development"]["entries"]:
+                    if prior["status"] == "active":
+                        prior.update(status="superseded", superseded_by=build_trigger)
             if etype != "review_failed":
                 feedback.append({"type": etype, "seq": seq, "by": event.get("actor"),
                                  "text": _one_line(payload.get("comment") or payload.get("text"), 500),
                                  "gate": payload.get("gate")})
+        elif etype == "feedback_routed" and payload.get("moved_to"):
+            pending_trigger = build_trigger = f"{etype}#{seq}"
+            for prior in steps["Development"]["entries"]:
+                if prior["status"] == "active":
+                    prior.update(status="superseded", superseded_by=build_trigger)
         elif etype == "approval_approved":
             approvals += 1
         elif etype == "entries_superseded":
@@ -460,10 +474,15 @@ def _template_rationale(events: list[dict[str, Any]]) -> str:
         elif etype == "approval_approved":
             lines.append(f"- {_one_line(p.get('gate'))} approved by {actor}.")
         elif etype == "approval_rejected":
-            lines.append(f"- {_one_line(p.get('gate'))} rejected by {actor}: \"{_one_line(p.get('comment'))}\". "
-                         "Affected work was superseded and redone.")
+            redone = "" if p.get("triage") else " Affected work was superseded and redone."
+            lines.append(f"- {_one_line(p.get('gate'))} rejected by {actor}: \"{_one_line(p.get('comment'))}\".{redone}")
         elif etype == "change_requested":
-            lines.append(f"- Change requested by {actor}: \"{_one_line(p.get('text'))}\". The build returned to the spec.")
+            lines.append(f"- Change requested by {actor}: \"{_one_line(p.get('text'))}\".")
+        elif etype == "feedback_routed":
+            routes = "; ".join(f"{_one_line(r.get('source'), 40)} -> {_one_line(r.get('back_to'), 40)} "
+                               f"({_one_line(r.get('reason'), 160)})" for r in p.get("routes", []))
+            moved = f" The build returned to {_one_line(p.get('moved_to'))}." if p.get("moved_to") else ""
+            lines.append(f"- Triage ({_one_line(p.get('routed_by'))}) routed the feedback: {routes}.{moved}")
         elif etype in ("checks_completed", "checks_passed", "checks_failed"):
             attempt = p.get("attempt", "?")
             if _checks_passed(e):
@@ -474,8 +493,7 @@ def _template_rationale(events: list[dict[str, Any]]) -> str:
                 last_failed = _one_line(p.get("summary"))
                 lines.append(f"- Checks attempt {attempt} failed: {last_failed}")
         elif etype == "review_failed":
-            lines.append(f"- Review found issues: {_one_line('; '.join(map(str, p.get('findings', []))))}. "
-                         "The work went back to the build stage.")
+            lines.append(f"- Review found issues: {_one_line('; '.join(map(str, p.get('findings', []))))}.")
         elif etype == "security_baseline_recorded":
             lines.append(f"- KODEM baseline of the base commit: {_severity_line(p.get('counts'))}.")
         elif etype == "security_failed":
@@ -552,6 +570,7 @@ def _template_stakeholder(manifest: dict[str, Any]) -> str:
         "escalated": f"Paused. The build needs help from the team ({step} step).",
         "cancelled": f"Stopped. The owner terminated the build ({step} step).",
         "paused": f"Paused by the owner ({step} step).",
+        "triage": f"Deciding where the latest feedback goes ({step} step).",
     }.get(status, f"In progress ({step} step).")
 
     out = [f"# {_one_line(run.get('title') or 'Feature build', 120)}: status update", "", f"**Status:** {where}", "",
