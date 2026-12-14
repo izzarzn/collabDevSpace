@@ -277,6 +277,9 @@ def detect_spec_kit(path: Path) -> dict[str, Any]:
     for folder, suffix in ((".github/agents", ".agent.md"), (".github/prompts", ".prompt.md")):
         for f in (path / folder).glob(f"speckit.*{suffix}"):
             commands.add(f.name[len("speckit."):-len(suffix)])
+    # Newer Spec Kit versions install Copilot commands as skills: .github/skills/speckit-<cmd>/SKILL.md
+    for f in (path / ".github" / "skills").glob("speckit-*/SKILL.md"):
+        commands.add(f.parent.name[len("speckit-"):])
     return {
         "initialized": (path / ".specify").is_dir(),
         "constitution": bool(text.strip()) and not _PLACEHOLDER.search(text),
