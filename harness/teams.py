@@ -124,9 +124,9 @@ class TeamsNotifications:
         if self.store.has_event(key):
             return
         run = self.store.get_run(run_id)
-        card = _card(f"Task started: {run['title']}", "A new build has started in Build Room.",
+        card = _card(f"Task started: {run['title']}", "A new build has started in CollabDevSpace.",
                      [("Build", run_id), ("Builder", run["owner"]), ("Repository", run["repo_url"]), ("Branch", run["branch"])],
-                     [], [("Open in Build Room", self._link(run_id))])
+                     [], [("Open in CollabDevSpace", self._link(run_id))])
         self._send(run_id, key, "started", card, event["id"])
 
     def _on_completed(self, event: dict[str, Any]) -> None:
@@ -138,7 +138,7 @@ class TeamsNotifications:
         pr_url = event["payload"]["url"]
         card = _card(f"Task completed: {run['title']}", "The pull request has been raised.",
                      [("Build", run_id), ("Builder", run["owner"]), ("Branch", run["branch"]), ("Pull request", pr_url)],
-                     [], [("Open pull request", pr_url), ("Open in Build Room", self._link(run_id))])
+                     [], [("Open pull request", pr_url), ("Open in CollabDevSpace", self._link(run_id))])
         self._send(run_id, key, "completed", card, event["id"], pull_request=pr_url)
 
 

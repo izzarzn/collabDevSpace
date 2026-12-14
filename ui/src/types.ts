@@ -32,6 +32,11 @@ export interface RepoInput {
   role?: "target" | "reference";
 }
 
+export interface RepoBranches {
+  default: string | null;
+  branches: string[];
+}
+
 export interface LinkInput {
   url: string;
   title: string;

@@ -49,6 +49,10 @@ export function plural(count: number, word: string, many = `${word}s`): string {
 
 export const upperFirst = (value: string) => value.charAt(0).toUpperCase() + value.slice(1);
 
+const CHECK_NAMES: Record<string, string> = { build: "Build", test: "Tests", lint: "Lint", typecheck: "Type check", secrets: "Secret scan", install: "Install" };
+/** Quality check name for people, e.g. "typecheck" -> "Type check". */
+export const checkName = (name: string) => CHECK_NAMES[name] ?? sentenceCase(name);
+
 const MINOR_WORDS = new Set(["a", "an", "and", "as", "at", "but", "by", "for", "in", "nor", "of", "on", "or", "the", "to", "via"]);
 /** Title Case for navigation, page and section titles (Dayforce menus), e.g. "Plan and tasks" -> "Plan and Tasks". */
 export const titleCase = (value: string) =>

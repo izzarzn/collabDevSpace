@@ -51,6 +51,8 @@ class Settings:
     # Repository Knowledge Graph MCP server (stdio), e.g. ["repo-kg-mcp"]. Empty = off: Repo Scout uses search.
     kg_command: tuple[str, ...] = ()
     kg_timeout_seconds: int = 120
+    # Hosts whose branches the dashboard may list (stops the server calling arbitrary addresses).
+    git_hosts: tuple[str, ...] = ("github.com",)
 
     @property
     def db_path(self) -> Path:
@@ -90,6 +92,7 @@ def load_settings() -> Settings:
                              (os.getenv("BUILDROOM_SIGNUP_DOMAINS") or "").split(",") if d.strip()),
         kg_command=_command(os.getenv("BUILDROOM_KG_COMMAND")),
         kg_timeout_seconds=int(os.getenv("BUILDROOM_KG_TIMEOUT") or 120),
+        git_hosts=tuple(h.strip().lower() for h in (os.getenv("BUILDROOM_GIT_HOSTS") or "github.com").split(",") if h.strip()),
     )
 
 

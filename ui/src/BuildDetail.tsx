@@ -19,7 +19,7 @@ import { defaultStage, type SideView, STEPS, StepHeader, stepOf, SubStageTabs, W
 
 const TEXT_TYPES = new Set(["md", "txt", "json", "csv", "yaml", "yml", "log", "feature"]);
 
-function Activity({ events }: { events: RunEvent[] }) {
+function Activity({ events, view }: { events: RunEvent[]; view: RunView }) {
   if (!events.length) return <Empty title="No activity yet" />;
   return (
     <ol className="br-activity">
@@ -29,7 +29,7 @@ function Activity({ events }: { events: RunEvent[] }) {
             ? <Avatar id={`act-${e.id}`} size="xs" initials={initials(e.actor)} title={e.actor} />
             : <span className="br-activity__icon" aria-hidden><Icon name={e.actor_kind === "agent" ? "bots" : "settings"} size="sm" /></span>}
           <div>
-            <strong className="evrBodyText2 evrDemiBold">{actorLabel(e)}</strong>
+            <strong className="evrBodyText2 evrDemiBold">{actorLabel(e, view)}</strong>
             <p className="evrCaptionText">{capitalize(describeEvent(e))}</p>
             <small className="evrCaptionText br-muted" title={e.created_at}>{timeAgo(e.created_at)}</small>
           </div>
@@ -224,7 +224,7 @@ export function BuildDetail() {
   };
 
   return (
-    <div className="br-page br-page--wide">
+    <div className="br-page br-page--wide br-page--fill">
       <PageState loading={view.isLoading || me.isLoading} error={view.error ?? me.error}>
         {view.data && me.data && (() => {
           const v = view.data;
@@ -289,7 +289,7 @@ export function BuildDetail() {
                     {sideView === "activity" ? (
                       <>
                         <header className="br-step-head"><h2 className="evrHeading3">Activity Log</h2></header>
-                        <Activity events={v.events} />
+                        <Activity events={v.events} view={v} />
                       </>
                     ) : sideView === "evidence" ? (
                       <>

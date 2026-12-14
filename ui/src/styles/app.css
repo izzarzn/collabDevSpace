@@ -65,13 +65,13 @@ h1, h2, h3, h4, p { margin: 0; }
 .br-recent__toggle { inline-size: 100%; border: 0; background: transparent; font: inherit; text-align: start; cursor: pointer; }
 .br-recent__toggle[aria-expanded="true"] { color: var(--evr-content-primary-highemp); font-weight: var(--evr-demi-bold-weight); }
 .br-recent__label { flex: 1; }
-/* Fills the rail to the bottom, so the sideways scrollbar sits at the bottom of the panel */
+/* Long titles end with "…"; the full title shows on hover (title attribute). Scrolls only up and down. */
 .br-recent__list {
-  display: grid; grid-template-columns: minmax(100%, max-content); align-content: start; gap: var(--evr-spacing-4xs);
-  margin: 0; padding: 0; list-style: none; overflow: auto;
+  display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--evr-spacing-4xs);
+  margin: 0; padding: 0; list-style: none; overflow-x: hidden; overflow-y: auto;
 }
 .br-recent__item {
-  display: block; padding: var(--evr-spacing-2xs) var(--evr-spacing-xs);
+  display: block; padding: var(--evr-spacing-2xs) var(--evr-spacing-xs); overflow: hidden; text-overflow: ellipsis;
   border-radius: var(--evr-radius-2xs); color: var(--evr-content-primary-lowemp); text-decoration: none; white-space: nowrap;
 }
 .br-recent__item:hover { background: var(--evr-surfaces-primary-hovered); color: var(--evr-content-primary-highemp); }
@@ -151,6 +151,39 @@ h1, h2, h3, h4, p { margin: 0; }
 .br-attach-form__actions { display: flex; align-items: center; gap: var(--evr-spacing-2xs); padding-top: calc(1lh + var(--evr-spacing-3xs) + var(--evr-spacing-2xs)); }
 .br-repo-form { position: relative; flex-direction: column; flex-wrap: nowrap; align-items: stretch; }
 .br-repo-form__close { position: absolute; inset-block-start: var(--evr-spacing-xs); inset-inline-end: var(--evr-spacing-xs); }
+.br-branch { display: grid; gap: var(--evr-spacing-3xs); min-inline-size: 0; }
+.br-branch__trigger {
+  display: flex; align-items: center; gap: var(--evr-spacing-2xs); inline-size: 100%; min-block-size: 3rem; min-inline-size: 0;
+  padding-inline: var(--evr-spacing-sm); border: 1px solid var(--evr-borders-primary-default); border-radius: var(--evr-radius-2xs);
+  background: var(--evr-surfaces-primary-default); color: var(--evr-content-primary-default); font: inherit; text-align: start; cursor: pointer;
+}
+.br-branch__trigger:hover:not(:disabled) { border-color: var(--evr-borders-primary-hovered); }
+.br-branch__trigger:focus-visible { outline: 2px solid var(--evr-interactive-primary-focus); outline-offset: 2px; }
+.br-branch__trigger:disabled { cursor: not-allowed; background: var(--evr-inactive-surfaces); }
+.br-branch__value { flex: 1; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.br-branch-menu { inline-size: min(22rem, calc(100vw - 2rem)); gap: var(--evr-spacing-2xs); padding: var(--evr-spacing-xs); }
+.br-branch-menu__body { display: grid; gap: var(--evr-spacing-2xs); }
+.br-branch-menu__search {
+  display: flex; align-items: center; gap: var(--evr-spacing-2xs); block-size: var(--evr-size-lg); padding-inline: var(--evr-spacing-2xs);
+  border: 1px solid var(--evr-borders-primary-default); border-radius: var(--evr-radius-2xs); color: var(--evr-content-primary-lowemp);
+}
+.br-branch-menu__search:focus-within { border-color: var(--evr-borders-primary-hovered); }
+.br-branch-menu__search input { flex: 1; min-inline-size: 0; border: 0; outline: 0; background: none; color: var(--evr-content-primary-default); font-family: inherit; }
+.br-password { position: relative; }
+.br-password input { padding-inline-end: calc(var(--evr-size-lg) + var(--evr-spacing-xs)); }
+/* Centred on the 48px input: label row (1lh + 3xs) plus (48px input - 24px button) / 2 */
+.br-password__toggle { position: absolute; inset-inline-end: var(--evr-spacing-xs); inset-block-start: calc(1lh + var(--evr-spacing-3xs) + var(--evr-spacing-xs)); }
+.br-branch-menu__list { display: grid; max-block-size: 18rem; overflow-y: auto; margin: 0; padding: 0; list-style: none; border-top: 1px solid var(--evr-borders-decorative-lowemp); }
+.br-branch-menu__item {
+  display: grid; grid-template-columns: 1rem minmax(0, 1fr) auto; align-items: center; gap: var(--evr-spacing-2xs);
+  inline-size: 100%; padding: var(--evr-spacing-2xs) var(--evr-spacing-xs); border: 0; border-bottom: 1px solid var(--evr-borders-decorative-lowemp);
+  background: none; color: var(--evr-content-primary-default); font: inherit; text-align: start; cursor: pointer;
+}
+.br-branch-menu__item:hover { background: var(--evr-surfaces-secondary-hovered); }
+.br-branch-menu__item:focus-visible { outline: 2px solid var(--evr-interactive-primary-focus); outline-offset: -2px; }
+.br-branch-menu__check { display: inline-flex; }
+.br-branch-menu__name { overflow-wrap: anywhere; }
+.br-branch-menu__state { padding: var(--evr-spacing-xs); }
 .br-repo-form__row { display: grid; gap: var(--evr-spacing-2xs); }
 .br-repo-form__fields { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--evr-spacing-sm); }
 .br-required { color: var(--evr-content-status-error-default); }
@@ -482,6 +515,10 @@ h1, h2, h3, h4, p { margin: 0; }
 .br-report table { word-break: normal; overflow-wrap: normal; }
 .br-report th { white-space: nowrap; }
 .br-table--static tbody tr { cursor: default; }
+.br-scope-question { border: 0; margin: 0 0 var(--evr-spacing-sm); padding: 0; }
+.br-scope-question legend { margin-bottom: var(--evr-spacing-2xs); }
+.br-scope-option { display: flex; align-items: flex-start; gap: var(--evr-spacing-2xs); margin: var(--evr-spacing-3xs) 0; }
+.br-scope-option input { margin-top: 3px; }
 
 /* Responsive: Everest breakpoints lg 1280, mdl 1024, md 768 */
 @media (max-width: 1279px) {
@@ -501,8 +538,33 @@ h1, h2, h3, h4, p { margin: 0; }
   .br-wf { position: static; max-block-size: none; }
 }
 
-
-.br-scope-question { border: 0; margin: 0 0 var(--evr-spacing-sm); padding: 0; }
-.br-scope-question legend { margin-bottom: var(--evr-spacing-2xs); }
-.br-scope-option { display: flex; align-items: flex-start; gap: var(--evr-spacing-2xs); margin: var(--evr-spacing-3xs) 0; }
-.br-scope-option input { margin-top: 3px; }
+/* Build page fills the screen: title, summary and workflow stay put; the whole right-hand card scrolls. */
+@media (min-width: 1024px) {
+  .br-content:has(> .br-page--fill) { padding-bottom: var(--evr-spacing-md); }
+  .br-page--fill { display: flex; flex-direction: column; block-size: calc(100dvh - var(--br-header-height) - var(--evr-spacing-md)); }
+  .br-page--fill > * { flex: none; }
+  .br-page--fill > .br-workflow { flex: 1; min-block-size: 0; grid-template-rows: minmax(0, 1fr); align-items: stretch; }
+  .br-page--fill .br-wf, .br-page--fill .br-chat { position: static; max-block-size: none; block-size: 100%; }
+  .br-page--fill .br-workflow__main { display: flex; flex-direction: column; min-block-size: 0; }
+  /* align-content: start stops short steps from stretching their rows; the block margin keeps the scrollbar arrows clear of the rounded corners */
+  .br-page--fill .br-workflow__main-inner {
+    flex: 1; min-block-size: 0; overflow-y: auto; align-content: start;
+    margin-block: var(--evr-spacing-sm); margin-inline-end: var(--evr-spacing-3xs); padding-block: var(--evr-spacing-2xs);
+  }
+}
+/* Between 1024 and 1279px the discussion stays a third column instead of dropping below, so the page still fits one screen */
+@media (min-width: 1024px) and (max-width: 1279px) {
+  .br-page--fill .br-workflow--chat { grid-template-columns: 14rem minmax(0, 1fr) minmax(16rem, 20rem); }
+  .br-page--fill .br-workflow--chat .br-chat { grid-column: auto; }
+}
+/* Shorter screens (e.g. 1366x768 or 125% Windows scaling): tighter spacing so the whole Workflow fits */
+@media (min-width: 1024px) and (max-height: 860px) {
+  .br-page--fill { gap: var(--evr-spacing-sm); }
+  .br-page--fill .br-wf { gap: var(--evr-spacing-sm); padding-block: var(--evr-spacing-sm); }
+  .br-page--fill .br-wf nav { gap: var(--evr-spacing-3xs); }
+  .br-page--fill .br-summary-strip > div { padding-block: var(--evr-spacing-2xs); }
+}
+@media (min-width: 1024px) and (max-height: 720px) {
+  .br-page--fill .br-wf__step { padding-block: var(--evr-spacing-4xs); }
+  .br-page--fill .br-wf__list { gap: 0; }
+}

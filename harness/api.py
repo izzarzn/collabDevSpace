@@ -30,6 +30,7 @@ from .notify import Notifier
 from .pipeline import load_pipeline
 from .preview import HEADERS as PREVIEW_HEADERS
 from .preview import PreviewNotFound, PreviewServer
+from .repo import list_branches
 from .policy import (
     EMAIL_PATTERN,
     MIN_PASSWORD_LENGTH,
@@ -52,6 +53,9 @@ from .workflow import MAX_ATTACHMENT_BYTES, Engine, current
 
 log = logging.getLogger("buildroom.api")
 RUN_ID = re.compile(r"^[a-zA-Z0-9_-]+$")
+# Same rule as RepoInput.url, with the host captured for the allow-list.
+REPO_URL = re.compile(r"^https://([A-Za-z0-9.-]+)(:\d+)?/[A-Za-z0-9._~/-]+$")
+BRANCH_CACHE_SECONDS = 60
 MEDIA_TYPES = {".json": "application/json", ".md": "text/markdown"}
 JiraKey = Annotated[str, StringConstraints(pattern=r"^[A-Z][A-Z0-9]{1,15}-\d{1,7}$")]
 PUBLIC_API = {"/api/health", "/api/auth/login", "/api/auth/signup", "/api/auth/options"}
@@ -421,6 +425,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/settings")
     def ui_settings() -> dict[str, Any]:
         return {"teams_channel_url": settings.teams_channel_url, "max_attachment_bytes": MAX_ATTACHMENT_BYTES}
+
+    branch_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+    branch_lock = threading.Lock()
+
+    @app.get("/api/repos/branches")
+    def repo_branches(url: str, request: Request) -> dict[str, Any]:
+        engine._require(member_of(request), "start_run", "list repository branches")
+        url = url.strip().removesuffix(".git")
+        match = REPO_URL.match(url) if len(url) <= 300 else None
+        if not match:
+            raise HarnessError("Use the repository's https URL, e.g. https://github.com/org/repo.")
+        host = match.group(1).lower()
+        if host not in settings.git_hosts:
+            raise HarnessError(f"Repositories on {host} are not allowed. Allowed: {', '.join(settings.git_hosts)}.")
+        now = time.monotonic()
+        with branch_lock:
+            hit = branch_cache.get(url)
+            if hit and now - hit[0] < BRANCH_CACHE_SECONDS:
+                return hit[1]
+        result = list_branches(url, settings.git_token)
+        with branch_lock:
+            branch_cache[url] = (now, result)
+            if len(branch_cache) > 200:
+                branch_cache.pop(next(iter(branch_cache)))
+        return result
 
     @app.get("/api/runs")
     def list_runs() -> list[dict[str, Any]]:

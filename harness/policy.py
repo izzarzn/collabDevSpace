@@ -51,7 +51,7 @@ def new_token(prefix: str) -> str:
 
 
 SESSION_HOURS = 12
-MIN_PASSWORD_LENGTH = 12
+MIN_PASSWORD_LENGTH = 8
 EMAIL_PATTERN = r"^[A-Za-z0-9._%+'-]{1,64}@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$"
 _SCRYPT = {"n": 2**14, "r": 8, "p": 1}
 
