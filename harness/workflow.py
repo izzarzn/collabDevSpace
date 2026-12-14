@@ -443,7 +443,8 @@ class Engine:
         hints = {
             "repo_profile": "Call scan_repo, then read the repo's conventions.",
             "spec_kit": ("The repo is not ready for Spec-Driven Development (" + "; ".join(self._spec_kit_gaps(run))
-                         + "). A human must run 'specify init --here --ai copilot' and fill in the constitution on "
+                         + "). A human must run 'specify init --here --integration copilot --script ps' (older "
+                         "Spec Kit CLI: '--ai copilot') and fill in the constitution on "
                          "the base branch. Call escalate with this reason."),
             "scope_ready": "Score the idea with the 7-point checklist and call assess_scope.",
             "spec": f"Write {folder}/spec.md and call submit_spec with its acceptance criteria.",

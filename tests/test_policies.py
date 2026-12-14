@@ -176,6 +176,17 @@ def test_detect_spec_kit(tmp_path: Path):
     assert detect_spec_kit(tmp_path)["constitution"] is True
 
 
+def test_detect_spec_kit_commands_installed_as_skills(tmp_path: Path):
+    (tmp_path / ".specify").mkdir()
+    for cmd in ("specify", "plan"):
+        (tmp_path / ".github" / "skills" / f"speckit-{cmd}").mkdir(parents=True)
+        (tmp_path / ".github" / "skills" / f"speckit-{cmd}" / "SKILL.md").write_text("x", encoding="utf-8")
+    (tmp_path / ".github" / "skills" / "speckit-tasks").mkdir()  # no SKILL.md: not a command
+    (tmp_path / ".github" / "agents").mkdir()
+    (tmp_path / ".github" / "agents" / "speckit.clarify.agent.md").write_text("x", encoding="utf-8")
+    assert detect_spec_kit(tmp_path)["commands"] == ["clarify", "plan", "specify"]
+
+
 # --------------------------------------------------------------- agent files
 def test_pipeline_tool_names_match_mcp_server():
     import asyncio

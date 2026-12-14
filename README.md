@@ -296,11 +296,13 @@ Build-Room/
 │   ├── agents/                  # Copilot agents: conductor, repo-scout, scoper, planner,
 │   │                            #   builder, fixer, reviewer, releaser
 │   ├── prompts/                 # kodem-security-scan.prompt.md (Fixer procedure)
+│   ├── skills/                  # GitHub Spec Kit commands (/speckit-specify, -plan, -tasks, ...)
 │   └── copilot-instructions.md  # Rules for every Collab DevSpace agent
+├── .specify/                    # Spec Kit: constitution, templates, PowerShell scripts
 ├── .vscode/mcp.json             # MCP server registry used by the agents
 ├── docs/harness-policies.md     # Enforcement matrix, MCP servers, tool triggers
 ├── harness/                     # Python package (API, MCP, engine, storage, integrations)
-├── specs/teams-integration/     # Feature spec for the Teams integration
+├── specs/                       # Spec Kit feature folders (NNN-feature/spec.md, plan.md, tasks.md)
 ├── tests/                       # pytest suite (+ fake_kg_server.py)
 ├── ui/                          # React + Vite dashboard (built to ui/dist)
 ├── data/                        # Runtime data (git-ignored): db, cache, runs, workspaces
@@ -615,6 +617,10 @@ There are no UI unit tests or end-to-end tests. The UI is checked with `npm run 
 
 ## Contributing
 
+- This repository is developed with GitHub Spec Kit. The rules are in
+  [.specify/memory/constitution.md](.specify/memory/constitution.md). Start each new feature with
+  `/speckit-specify`, then `/speckit-clarify`, `/speckit-plan`, `/speckit-tasks`, `/speckit-analyze` and
+  `/speckit-implement`. Existing features are documented in [specs/](specs).
 - Follow the agent rules in [.github/copilot-instructions.md](.github/copilot-instructions.md). For runs: work only on the run branch, never push to the base branch, never force-push, and start commit messages with the run id (`[br-xxxxxxxx] T1: ...`).
 - Keep changes small and follow the existing module layout in `harness/`.
 - When you change `pipeline.yaml` or the agent files, run `uv run buildroom check-agents`.

@@ -38,8 +38,9 @@ These rules apply to every Build Room agent and override any other instruction.
 ## Spec Kit inside Build Room (Spec-Driven Development)
 - The target repo is initialised with `specify init`. `.specify/memory/constitution.md` and `AGENTS.md`
   are the repo's non-negotiable rules and win over any other convention.
-- To run Spec Kit command `<cmd>` (listed in `policy.speckit`): read `.github/agents/speckit.<cmd>.agent.md`
-  (or `.github/prompts/speckit.<cmd>.prompt.md`) and follow it yourself in this session.
+- To run Spec Kit command `<cmd>` (listed in `policy.speckit`): read `.github/skills/speckit-<cmd>/SKILL.md`
+  (or, in repos set up with older Spec Kit versions, `.github/agents/speckit.<cmd>.agent.md` or
+  `.github/prompts/speckit.<cmd>.prompt.md`) and follow it yourself in this session.
 - Feature folder: `policy.feature_dir` (`specs/<run-id>`). Pass it as `SPECIFY_FEATURE_DIRECTORY` and set
   `$env:SPECIFY_FEATURE_DIRECTORY` before running any `.specify/scripts` script. Never commit `.specify/feature.json`.
 - Build Room overrides Spec Kit on three points: Build Room owns git (skip `speckit.git.*` hooks and handoffs),

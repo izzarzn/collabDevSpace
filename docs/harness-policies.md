@@ -264,8 +264,9 @@ terminal, and Opengrep downloaded once so SAST never prompts.
 
 ### Running Spec Kit commands inside Build Room
 
-Agents run Spec Kit commands themselves. They read `.github/agents/speckit.<cmd>.agent.md` (or the matching
-prompt file) and follow it in the same session. This uses no extra subagent and keeps the context inside one
+Agents run Spec Kit commands themselves. They read `.github/skills/speckit-<cmd>/SKILL.md` (current Spec Kit)
+or `.github/agents/speckit.<cmd>.agent.md` / the matching prompt file (older versions), and follow it in the
+same session. This uses no extra subagent and keeps the context inside one
 stage. Build Room overrides Spec Kit on three points:
 - **Feature folder:** `SPECIFY_FEATURE_DIRECTORY=specs/<run-id>`. Spec Kit (current versions) supports
   this override, so the folder is independent of the branch name. `.specify/feature.json` is never committed.
@@ -279,6 +280,7 @@ stage. Build Room overrides Spec Kit on three points:
 ```powershell
 uv tool install specify-cli --from git+https://github.com/github/spec-kit@v0.12.4 --force --system-certs
 specify init --here --ai copilot --script ps
+# current Spec Kit CLI (no --ai option): specify init --here --integration copilot --script ps
 # then fill in .specify/memory/constitution.md (/speckit.constitution) and add AGENTS.md
 ```
 
