@@ -15,3 +15,6 @@ data/
 
 # UI build output
 ui/dist/
+
+#playwright checks
+.playwright-mcp/

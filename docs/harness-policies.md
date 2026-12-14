@@ -73,6 +73,7 @@ Setup (once per developer):
 | fixer | search, edit, runCommands | buildroom, sonarqube, chrome-devtools |
 | reviewer | search, runCommands (no `edit`) | buildroom, sonarqube, playwright |
 | releaser | runCommands, search | buildroom, github, atlassian-mcp-server |
+| triage | search (no `edit`, no `runCommands`) | buildroom, figma |
 
 `buildroom check-agents` reads the `tools:` frontmatter of every `.github/agents/<name>.agent.md` file and
 reports:
@@ -106,6 +107,7 @@ reports:
 | `submit_security_scan` | `quality` | After the checks pass: the baseline once per run, then each checked commit |
 | `submit_review` | `review` | After the checklist review |
 | `record_pull_request` | `pull_request` | After the PR is found or created |
+| `route_feedback` | only while the run is in `triage` | Triage agent, once per triage, with a level for every item |
 
 `get_run` returns `policy.allowed_tools`, `policy.speckit`, `policy.feature_dir`, `policy.tool_budget` and
 `policy.tool_calls_used`, so agents don't need to guess what they may call.
@@ -128,6 +130,7 @@ reports:
 | reviewer | Playwright | An acceptance criterion is visible in a web UI and the app starts locally. Report observed vs code-read results. | |
 | releaser | GitHub | Look for an existing PR from the run branch first, then create or update it. | Merge, approve, auto-merge |
 | releaser | Atlassian | The idea has a Jira key and no comment mentions the run id. Add one comment. | Change Jira status |
+| triage | Figma | A feedback item links a Figma frame. Read that frame once to size the change. | Browse other files |
 
 Shared rules (in `.github/copilot-instructions.md`):
 - If a server is unavailable (no VPN, auth error), continue without it, say so, and don't retry more than once.
@@ -183,12 +186,42 @@ flowchart LR
 
 | Rule | Value | Behaviour |
 |---|---|---|
-| Stage tool budget | repo_scan 15, scope 20, spec 15, plan 15, build 30, quality 30, review 10, pull_request 10, others 25 | Counts the run owner's Build Room calls while the run is `active`. When the budget is used up, the harness logs `budget_exceeded` and escalates the run. |
+| Stage tool budget | repo_scan 15, scope 20, spec 15, plan 15, build 30, quality 30, review 10, pull_request 10, others 25 | Counts the run owner's Build Room calls while the run is `active` or in `triage`. When the budget is used up, the harness logs `budget_exceeded` and escalates the run. |
 | Fresh budget | on every stage visit, and on human resume | `run.data.usage.<stage>.total_calls` keeps the full history for cost reporting |
 | Unmetered | `escalate`, `wait_for_approval` | Stopping and waiting always work. Gate polling is not counted (the run is not `active`). |
 | Consecutive rejected calls | 3 per stage | A blocked tool, a missing requirement or a validation error each counts. Any successful call resets the counter. |
 | Other members | | Viewers' calls on someone else's run don't use the owner's budget and can't escalate it |
 | Check fix attempts | `checks.max_retries` (3) | Unchanged |
+| Triage budget | `remediation.triage_tool_budget` (12) | Fresh for every triage; the Conductor's status checks count too. While the run is in `triage` only `route_feedback` and the always-allowed tools work, and only rejected `route_feedback` calls count as errors. |
+| Review send-backs | `remediation.max_review_send_backs` (3) per run | The next failed review escalates; resuming hands its findings to triage |
+
+### Feedback triage (`pipeline.yaml` → `remediation`)
+
+A gate rejection, a change request, an approved suggestion or a failed AI review puts the run in status
+`triage` (the stage stays). The Conductor hands it to the Triage agent, which calls `route_feedback` with a
+level per item: `scope` → spec, `tasks` → plan, `code` → build. The harness moves the run back to the earliest of
+those stages (superseding that stage and everything after it) or, when the stage is still ahead, stores the
+feedback there and restores the previous status. A gate only allows levels before it; the harness routes on its
+own when only one level is possible (e.g. spec approval) or when `remediation.triage` is `false`. Events:
+`triage_started`, `feedback_routed` (routes, reasons, `moved_to`, `routed_by`).
+
+- The owner can still decide a pending gate during triage: approving moves on and the waiting feedback is routed
+  from the next stage; sending back adds the comment to the same triage. Approving the release is refused while
+  feedback waits, because finishing the build would drop it.
+- Routing never lifts an escalation: if the run was escalated, it stays escalated (at the new stage if it moved)
+  until the owner resumes it. The Triage agent is the only one that decides levels: after a resume it triages
+  again (the server's LLM router and the owner's dashboard routing were removed; `remediation.auto_triage` is
+  refused).
+- At most 20 pieces of feedback wait per triage. The Triage agent has no terminal: `context.triage.diff` is the
+  last checked commit's patch (masked, at most 30,000 characters).
+- `remediation.speckit` (`[analyze]`, the only command allowed): when the repo uses Spec Kit (or it is required),
+  `get_run` in triage returns it in `policy.speckit`, names `/speckit.analyze` in `next_step` and adds
+  `context.triage.constitution`. The Triage agent applies the analyze rules read-only (no scripts, no hooks) to
+  each item against the constitution, `spec.md`, `plan.md` and `tasks.md`, escalates constitution conflicts, and
+  names the affected artifact in each reason. The command counts towards the `spec_kit` repo requirement.
+- `remediation.fallback_seconds` (0 = off): feedback still waiting this long (since the server first saw it)
+  takes its default level (`routed_by: harness`, `harness/triage_fallback.py`). Escalated and paused runs are
+  never routed.
 
 ### Quality checks (`pipeline.yaml` → `checks`)
 
@@ -248,7 +281,7 @@ terminal, and Opengrep downloaded once so SAST never prompts.
 | AIDLC / Spec Kit rule | Build Room implementation |
 |---|---|
 | People decide, agents prepare (12) | Gates `gate_spec`, `gate_plan`, `gate_preview`, `gate_release`. Only the builder who started the build approves or rejects them. Agents can never approve (agent tokens lose approve permissions). |
-| Preview before the PR | `gate_preview` (after review, before `pull_request`) shows the UI built from the commit that passed the checks in a sandboxed iframe (CSP `sandbox`, no same-origin, so it cannot read the dashboard session or call the API). Links are random, read-only, expire after an hour and stop working when the workspace moves to another commit; paths outside the build folder, dot files and `.git` are refused. Single-page apps (Angular, React, Vue) work as built: `<base href>` is rewritten to the link and extension-less paths fall back to `index.html`. Optional `.buildroom/preview.json` (synthetic data only) sets the build folder, entry route, seeded in-memory storage and API mocks so dashboards show demo data without a backend. Reject with a comment sends the run back to `build` with that feedback. |
+| Preview before the PR | `gate_preview` (after review, before `pull_request`) shows the UI built from the commit that passed the checks in a sandboxed iframe (CSP `sandbox`, no same-origin, so it cannot read the dashboard session or call the API). Links are random, read-only, expire after an hour and stop working when the workspace moves to another commit; paths outside the build folder, dot files and `.git` are refused. Single-page apps (Angular, React, Vue) work as built: `<base href>` is rewritten to the link and extension-less paths fall back to `index.html`. Optional `.buildroom/preview.json` (synthetic data only) sets the build folder, entry route, seeded in-memory storage and API mocks so dashboards show demo data without a backend. Only the build's own pages are listed: a page whose file, or a file in its folder, changed between the base and the checked commit (no match means no preview; if the diff cannot be read, all pages are listed). Built apps whose pages live in `dist/` list their routes with `"only_routes": true`. Reject with a comment sends the run back to `build` with that feedback. |
 | "A prior yes does not authorize a changed payload" (12) | A change request cancels the pending approval and clears later results. A rejection sends the run back and needs approval again. |
 | Implement only approved scope; keep checks honest (07) | Builder follows the approved tasks.md. Fixer never skips or deletes tests, never lowers thresholds and never changes Sonar issue status. |
 | Independent review (07) | The AI reviewer is evidence only. The builder who started the build approves the release; the merge on GitHub still follows the repo's own review rules. |
@@ -259,14 +292,13 @@ terminal, and Opengrep downloaded once so SAST never prompts.
 | Pin: the source revision behind a run (14) | `repo_profile.base_sha`, and checks record the exact commit sha |
 | Constitution = non-negotiable rules (Spec Kit) | `spec_kit` requirement: `.specify/memory/constitution.md` must exist and be filled in. Repo Scout reads it first. Analyze must report `constitution_ok`. |
 | AGENTS.md single source of truth (Spec Kit) | Detected in the repo profile and read before other conventions |
-| specify → clarify → plan → tasks → analyze → implement | `spec` stage: `specify, clarify`. `plan` stage: `plan, tasks, analyze`. `build` stage: `implement`. Shown in `policy.speckit` and `next_step`. |
+| specify → clarify → plan → tasks → analyze → implement | `spec` stage: `specify, clarify`. `plan` stage: `plan, tasks, analyze`. `build` stage: `implement`. Triage: `analyze` (read-only, `remediation.speckit`). Shown in `policy.speckit` and `next_step`. |
 | Spec artifacts in git | `specs/<run-id>/spec.md`, `plan.md`, `tasks.md` are required paths, committed with the code |
 
 ### Running Spec Kit commands inside Build Room
 
-Agents run Spec Kit commands themselves. They read `.github/skills/speckit-<cmd>/SKILL.md` (current Spec Kit)
-or `.github/agents/speckit.<cmd>.agent.md` / the matching prompt file (older versions), and follow it in the
-same session. This uses no extra subagent and keeps the context inside one
+Agents run Spec Kit commands themselves. They read `.github/agents/speckit.<cmd>.agent.md` (or the matching
+prompt file) and follow it in the same session. This uses no extra subagent and keeps the context inside one
 stage. Build Room overrides Spec Kit on three points:
 - **Feature folder:** `SPECIFY_FEATURE_DIRECTORY=specs/<run-id>`. Spec Kit (current versions) supports
   this override, so the folder is independent of the branch name. `.specify/feature.json` is never committed.
@@ -280,7 +312,6 @@ stage. Build Room overrides Spec Kit on three points:
 ```powershell
 uv tool install specify-cli --from git+https://github.com/github/spec-kit@v0.12.4 --force --system-certs
 specify init --here --ai copilot --script ps
-# current Spec Kit CLI (no --ai option): specify init --here --integration copilot --script ps
 # then fill in .specify/memory/constitution.md (/speckit.constitution) and add AGENTS.md
 ```
 

@@ -58,6 +58,15 @@ def pass_preview_gate(engine, people, run_id):
         engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "approve")
 
 
+def route(engine, agent, run_id, *levels, reason="Fits this stage"):
+    """Act as the triage agent: one level per pending item, or one level for all of them."""
+    triage = engine.store.get_run(run_id)["data"]["triages"][-1]
+    items = triage["items"]
+    levels = levels if len(levels) == len(items) else levels * len(items)
+    return engine.route_feedback(agent, run_id, triage["id"], [
+        {"item_id": i["id"], "level": level, "reason": reason} for i, level in zip(items, levels)])
+
+
 def to_gate_plan(engine, people, run_id):
     agent = people["asha_agent"]
     engine.advance(agent, run_id, "intake")
@@ -210,10 +219,14 @@ def test_reject_sends_back_with_feedback(engine, people):
         engine.decide(people["asha"], approval["id"], "reject")
     engine.decide(people["asha"], approval["id"], "reject", "Only annual leave for now")
     run = engine.store.get_run(run_id)
+    assert run["status"] == "triage" and run["current_stage"] == "gate_plan"
+    assert engine.agent_view(run_id)["context"]["triage"]["items"][0]["allowed_levels"] == ["scope", "tasks"]
+    route(engine, people["asha_agent"], run_id, "tasks")
+    run = engine.store.get_run(run_id)
     assert run["current_stage"] == engine.pipeline.stage("gate_plan").on_reject and run["status"] == "active"
     assert current(run["data"], "plan") is None
     rejected = run["data"]["plan"][-1]
-    assert rejected["status"] == "superseded" and rejected["superseded_by"].startswith("approval_rejected#")
+    assert rejected["status"] == "superseded" and rejected["superseded_by"].startswith("feedback_routed#")
     assert "Only annual leave" in engine.guidance(run)
 
     engine.submit_plan(people["asha_agent"], run_id, f"specs/{run_id}/plan.md", [
@@ -310,6 +323,8 @@ def test_change_request_goes_back_to_spec_and_keeps_pr(engine, people):
     engine.record_pull_request(agent, run_id, "https://github.com/org/repo/pull/7", 7)
 
     engine.request_change(people["priya"], run_id, "Also show pending requests")
+    assert engine.store.get_run(run_id)["status"] == "triage"
+    route(engine, agent, run_id, "scope")
     run = engine.store.get_run(run_id)
     assert run["current_stage"] == "spec"
     assert current(run["data"], "checks") is None and current(run["data"], "review") is None
@@ -329,7 +344,8 @@ def test_failed_review_sends_back_to_build(engine, people):
     pass_security(engine, agent, run_id)
     engine.advance(agent, run_id, "quality")
     result = engine.submit_review(agent, run_id, {**REVIEW_OK, "acceptance_criteria_tested": False}, ["AC-2 untested"])
-    assert result["current_stage"] == "build"
+    assert result["current_stage"] == "review" and result["status"] == "triage"
+    assert route(engine, agent, run_id, "code")["current_stage"] == "build"
 
 
 def test_review_ui_evidence(engine, people):
@@ -350,7 +366,9 @@ def test_review_ui_evidence(engine, people):
         {"ac_id": "AC-1", "method": "observed", "result": "pass", "note": "Balances shown"},
         {"ac_id": "AC-2", "method": "observed", "result": "fail", "note": "No warning at zero"},
     ])
-    assert result["passed"] is False and result["current_stage"] == "build"
+    assert result["passed"] is False and result["status"] == "triage"
+    route(engine, agent, run_id, "code")
+    assert engine.store.get_run(run_id)["current_stage"] == "build"
     review = engine.store.get_run(run_id)["data"]["review"][-1]
     assert review["findings"] == ["AC-2: UI check failed (observed): No warning at zero"]
     assert [e["method"] for e in review["ui_evidence"]] == ["observed", "observed"]
@@ -362,6 +380,10 @@ def test_check_events_are_recorded(engine, people):
     engine.record_check_event(agent, run_id, "check_step", {"name": "lint", "status": "passed"})
     event = engine.store.find_events("check_step", run_id)[-1]
     assert event["payload"] == {"name": "lint", "status": "passed"} and event["actor"] == agent.actor
+
+    engine.pause(people["asha"], run_id)
+    engine.record_check_event(agent, run_id, "check_step", {"name": "test", "status": "passed"})
+    assert len(engine.store.find_events("check_step", run_id)) == 1
 
 
 def to_quality(engine, people):
@@ -442,6 +464,7 @@ def test_failed_review_resets_security_rounds(engine, people):
     engine.submit_security_scan(agent, run_id, "change", "def5678", SCANS, [])
     engine.advance(agent, run_id, "quality")
     engine.submit_review(agent, run_id, {**REVIEW_OK, "security_ok": False}, ["src/a.js: XSS"])
+    route(engine, agent, run_id, "code")
     data = engine.store.get_run(run_id)["data"]
     assert data["security_failed_rounds"] == 0 and current(data, "security") is None
     assert data["security_baseline"]["sha"] == "abc1234"

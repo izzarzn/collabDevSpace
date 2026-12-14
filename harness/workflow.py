@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import secrets
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
@@ -12,7 +13,7 @@ from .checks import compact_event
 from .config import Settings
 from .metrics import METRICS
 from .notify import Notifier
-from .pipeline import Pipeline, StageDef
+from .pipeline import REMEDIATION_LEVELS, TRIAGE_TOOL, Pipeline, StageDef
 from .policy import HarnessError, Member, PermissionDenied, mask_secrets
 from .scope import (AcceptanceCriterion, Analysis, Question, Task, assess_scope, validate_plan, validate_repo_path,
                     validate_spec)
@@ -21,6 +22,8 @@ from .store import Store, now
 ACTIVE, WAITING, ESCALATED, COMPLETED = "active", "waiting_approval", "escalated", "completed"
 CANCELLED, PAUSED = "cancelled", "paused"
 FINISHED = (COMPLETED, CANCELLED)
+# Feedback is waiting for the triage agent; the run keeps its stage until it is routed.
+TRIAGE = "triage"
 SYSTEM = "system"
 DETAILS = ("status", "stage", "full")
 
@@ -54,6 +57,9 @@ MAX_CONTEXT_FILES = 15
 MAX_INSPECTED_FILES = 40
 SEVERITY_ORDER = ("critical", "high", "medium")
 SCAN_PROCEDURE = ".github/prompts/kodem-security-scan.prompt.md"
+MAX_TRIAGE_ITEMS = 20
+MAX_TRIAGE_DIFF_CHARS = 30_000
+CONSTITUTION_PATH = ".specify/memory/constitution.md"
 
 
 def _slug(text: str) -> str:
@@ -122,6 +128,8 @@ class Engine:
         self.pipeline = pipeline
         self.settings = settings
         self.notifier = notifier
+        # Reads a run artifact (e.g. a check patch); the API wires it to the run store.
+        self.read_artifact: Callable[[str, str], str | None] | None = None
 
     # ------------------------------------------------------------- helpers
     def _load(self, conn, run_id: str) -> dict[str, Any]:
@@ -161,6 +169,14 @@ class Engine:
         return stage
 
     def _status_hint(self, run: dict[str, Any]) -> str:
+        if run["status"] == TRIAGE:
+            triage = self._open_triage(run["data"]) or {}
+            speckit = self._triage_speckit(run)
+            check = ("apply the " + ", ".join(f"/speckit.{c}" for c in speckit) + " rules read-only (no scripts) to "
+                     "each item against the constitution, spec.md, plan.md and tasks.md, " if speckit else "")
+            return (f"Feedback is being triaged ({triage.get('id', 'triage')}). Stage agents: stop and return to the "
+                    f"Conductor. Triage agent: read context.triage, {check}then call route_feedback once with a level "
+                    f"for every item (triage_id='{triage.get('id', '')}').")
         if run["status"] == WAITING and self.pipeline.stage(run["current_stage"]).preview:
             return ("Call wait_for_approval. Tell the user to open the build on the dashboard and try the UI preview: "
                     "approving raises the pull request, rejecting sends the build back with their comments.")
@@ -199,7 +215,10 @@ class Engine:
             gaps.append("Spec Kit is not initialised (no .specify folder)")
         if not kit.get("constitution"):
             gaps.append(".specify/memory/constitution.md is missing or still a template")
-        needed = sorted({c for s in self.pipeline.stages for c in s.speckit} - set(kit.get("commands", [])))
+        needed = {c for s in self.pipeline.stages for c in s.speckit}
+        if self.pipeline.remediation.triage:
+            needed |= set(self.pipeline.remediation.speckit)
+        needed = sorted(needed - set(kit.get("commands", [])))
         if needed:
             gaps.append("missing Spec Kit commands: " + ", ".join(needed))
         return gaps
@@ -207,12 +226,15 @@ class Engine:
     def _spec_kit_required(self) -> bool:
         return self.pipeline.sdd is None or self.pipeline.sdd.require_spec_kit
 
-    def _speckit_commands(self, run: dict[str, Any], stage: StageDef) -> list[str]:
-        """Spec Kit commands for this stage. Empty when Spec Kit is optional and the repo does not have it."""
+    def _speckit_commands(self, run: dict[str, Any], commands: list[str]) -> list[str]:
+        """The given Spec Kit commands. Empty when Spec Kit is optional and the repo does not have it."""
         if self._spec_kit_required():
-            return stage.speckit
+            return commands
         kit = (run["data"].get("repo_profile") or {}).get("spec_kit") or {}
-        return stage.speckit if kit.get("initialized") else []
+        return commands if kit.get("initialized") else []
+
+    def _triage_speckit(self, run: dict[str, Any]) -> list[str]:
+        return self._speckit_commands(run, self.pipeline.remediation.speckit)
 
     def _feature_dir(self, run_id: str) -> str | None:
         return self.pipeline.sdd.folder(run_id) if self.pipeline.sdd else None
@@ -220,6 +242,21 @@ class Engine:
     @staticmethod
     def _usage(run: dict[str, Any], stage_id: str) -> dict[str, int]:
         return run["data"].setdefault("usage", {}).setdefault(stage_id, {"calls": 0, "errors": 0, "total_calls": 0})
+
+    def _budget(self, run: dict[str, Any]) -> tuple[str, int]:
+        """Usage key and tool budget of what the run is doing now: a stage, or a triage."""
+        if run["status"] == TRIAGE:
+            return TRIAGE, self.pipeline.remediation.triage_tool_budget
+        return run["current_stage"], self.pipeline.tool_budget(run["current_stage"])
+
+    def _allowed_tools(self, run: dict[str, Any]) -> list[str]:
+        return self.pipeline.triage_tools() if run["status"] == TRIAGE else self.pipeline.allowed_tools(
+            run["current_stage"])
+
+    def _current_agent(self, run: dict[str, Any], stage: StageDef) -> str | None:
+        if run["status"] == TRIAGE:
+            return "triage"
+        return stage.agent
 
     # ------------------------------------------------------- tool policy
     def guard_tool(self, member: Member, run_id: str, tool: str) -> None:
@@ -231,17 +268,18 @@ class Engine:
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             stage = run["current_stage"]
-            allowed = self.pipeline.allowed_tools(stage)
+            key, budget = self._budget(run)
+            allowed = self._allowed_tools(run)
             if tool not in allowed:
-                blocked = (f"'{tool}' is not allowed in stage '{stage}'. Allowed now: {', '.join(allowed)}. "
+                where = "while feedback is being triaged" if run["status"] == TRIAGE else f"in stage '{stage}'"
+                blocked = (f"'{tool}' is not allowed {where}. Allowed now: {', '.join(allowed)}. "
                            "Call get_run and follow next_step.")
-            elif (tool not in self.pipeline.policies.unmetered_tools and run["status"] == ACTIVE
+            elif (tool not in self.pipeline.policies.unmetered_tools and run["status"] in (ACTIVE, TRIAGE)
                   and run["owner"] == member.name):
-                usage = self._usage(run, stage)
-                budget = self.pipeline.tool_budget(stage)
+                usage = self._usage(run, key)
                 if usage["calls"] >= budget:
-                    over_budget = (f"Tool budget used up in stage '{stage}' ({budget} calls). "
-                                   "A human must review the run and resume it.")
+                    over_budget = (f"Tool budget used up in {key if key == TRIAGE else f'stage {stage!r}'} "
+                                   f"({budget} calls). A human must review the run and resume it.")
                 else:
                     usage["calls"] += 1
                     usage["total_calls"] += 1
@@ -250,7 +288,7 @@ class Engine:
             self._deny(member, f"call {tool}", blocked, run_id)
         if over_budget:
             self.store.log_event(type="budget_exceeded", run_id=run_id, stage=stage, actor=SYSTEM, actor_kind=SYSTEM,
-                                 payload={"tool": tool, "budget": self.pipeline.tool_budget(stage)})
+                                 payload={"tool": tool, "budget": budget, **({"triage": True} if key == TRIAGE else {})})
             self.escalate(SYSTEM, run_id, over_budget)
             raise HarnessError(over_budget + " The run is escalated: stop working on it.")
 
@@ -259,26 +297,30 @@ class Engine:
         failed too many times in a row (AIDLC: stop when a failure repeats without progress)."""
         with self.store.tx() as conn:
             run = self.store.get_run(run_id, conn)
-            if not run or run["status"] != ACTIVE or run["owner"] != member.name:
+            if not run or run["status"] not in (ACTIVE, TRIAGE) or run["owner"] != member.name:
                 return False
+            if run["status"] == TRIAGE and tool != TRIAGE_TOOL:
+                return False  # e.g. advance_stage from a stage agent still running when triage started
             stage = run["current_stage"]
-            usage = self._usage(run, stage)
+            key = self._budget(run)[0]
+            usage = self._usage(run, key)
             usage["errors"] += 1
             errors = usage["errors"]
             self.store.update_run(conn, run)
         limit = self.pipeline.policies.max_consecutive_errors
         if errors < limit:
             return False
-        self.escalate(SYSTEM, run_id, f"{errors} rejected calls in a row in stage '{stage}'. Last: {tool}: {message}")
+        where = "while feedback was being triaged" if key == TRIAGE else f"in stage '{stage}'"
+        self.escalate(SYSTEM, run_id, f"{errors} rejected calls in a row {where}. Last: {tool}: {message}")
         return True
 
     def note_tool_success(self, run_id: str) -> None:
         run = self.store.get_run(run_id)
-        if not run or not run["data"].get("usage", {}).get(run["current_stage"], {}).get("errors"):
+        if not run or not run["data"].get("usage", {}).get(self._budget(run)[0], {}).get("errors"):
             return
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
-            self._usage(run, run["current_stage"])["errors"] = 0
+            self._usage(run, self._budget(run)[0])["errors"] = 0
             self.store.update_run(conn, run)
     def _append_version(self, run: dict[str, Any], kind: str, fields: dict[str, Any]) -> dict[str, Any]:
         """Add a new version; the previous active one is kept but marked superseded."""
@@ -313,7 +355,7 @@ class Engine:
         return {
             "run": run,
             "stages": stages,
-            "current_agent": stage.agent,
+            "current_agent": self._current_agent(run, stage),
             "missing_requirements": self._missing_requirements(run, stage),
             "pending_approval": self.store.pending_approval(run_id),
             "approvals": self.store.approvals_for_run(run_id),
@@ -324,12 +366,14 @@ class Engine:
         }
 
     def _policy(self, run: dict[str, Any], stage: StageDef) -> dict[str, Any]:
-        usage = run["data"].get("usage", {}).get(stage.id, {})
+        key, budget = self._budget(run)
+        usage = run["data"].get("usage", {}).get(key, {})
         return {
-            "allowed_tools": self.pipeline.allowed_tools(stage.id),
-            "speckit": self._speckit_commands(run, stage),
+            "allowed_tools": self._allowed_tools(run),
+            "speckit": self._triage_speckit(run) if run["status"] == TRIAGE else self._speckit_commands(
+                run, stage.speckit),
             "feature_dir": self._feature_dir(run["id"]),
-            "tool_budget": self.pipeline.tool_budget(stage.id),
+            "tool_budget": budget,
             "tool_calls_used": usage.get("calls", 0),
         }
 
@@ -348,7 +392,7 @@ class Engine:
         brief: dict[str, Any] = {
             "run": {k: run[k] for k in ("id", "title", "owner", "status", "current_stage", "branch", "base_branch",
                                      "repo_url")},
-            "current_agent": stage.agent,
+            "current_agent": self._current_agent(run, stage),
             "progress": f"{self.pipeline.index(stage.id) + 1}/{len(self.pipeline.stages)}",
             "missing_requirements": self._missing_requirements(run, stage),
             "pending_approval": {"id": pending["id"], "stage": pending["stage"]} if pending else None,
@@ -356,7 +400,8 @@ class Engine:
             "policy": self._policy(run, stage),
         }
         if detail == "stage":
-            brief["context"] = self._stage_context(run, stage.id)
+            brief["context"] = self._triage_context(run) if run["status"] == TRIAGE else self._stage_context(
+                run, stage.id)
         return brief
 
     def _stage_context(self, run: dict[str, Any], stage_id: str) -> dict[str, Any]:
@@ -423,14 +468,14 @@ class Engine:
             run = self.store.get_run(run_id, conn)
             if not run:
                 return None
-            stage = run["current_stage"]
-            usage = self._usage(run, stage)
+            key, budget = self._budget(run)
+            usage = self._usage(run, key)
             usage["response_chars"] = usage.get("response_chars", 0) + response_chars
             self.store.update_run(conn, run)
-        budget = self.pipeline.tool_budget(stage)
         if usage["calls"] < max(1, round(budget * self.pipeline.policies.budget_warning_ratio)):
             return None
-        return (f"Budget: {usage['calls']} of {budget} Build Room calls used in stage '{stage}'. "
+        where = "this triage" if key == TRIAGE else f"stage '{key}'"
+        return (f"Budget: {usage['calls']} of {budget} Build Room calls used in {where}. "
                 "Finish this stage now, or call escalate if you are stuck.")
 
     def guidance(self, run: dict[str, Any]) -> str:
@@ -443,8 +488,7 @@ class Engine:
         hints = {
             "repo_profile": "Call scan_repo, then read the repo's conventions.",
             "spec_kit": ("The repo is not ready for Spec-Driven Development (" + "; ".join(self._spec_kit_gaps(run))
-                         + "). A human must run 'specify init --here --integration copilot --script ps' (older "
-                         "Spec Kit CLI: '--ai copilot') and fill in the constitution on "
+                         + "). A human must run 'specify init --here --ai copilot' and fill in the constitution on "
                          "the base branch. Call escalate with this reason."),
             "scope_ready": "Score the idea with the 7-point checklist and call assess_scope.",
             "spec": f"Write {folder}/spec.md and call submit_spec with its acceptance criteria.",
@@ -456,7 +500,7 @@ class Engine:
             "pull_request": "Open the pull request (or reuse the existing one) and call record_pull_request.",
         }
         parts = [f"Stage '{stage.id}' ({stage.title}), agent: {stage.agent or 'conductor'}."]
-        speckit = self._speckit_commands(run, stage)
+        speckit = self._speckit_commands(run, stage.speckit)
         if speckit:
             parts.append("Spec Kit: run " + " -> ".join(f"/speckit.{c}" for c in speckit)
                          + f" with SPECIFY_FEATURE_DIRECTORY={folder}.")
@@ -608,26 +652,41 @@ class Engine:
                        f"Only the builder who started this build ({run['owner']}) can approve its gates.", run["id"])
         if decision == "reject" and not (comment or "").strip():
             raise HarnessError("A rejection needs a comment explaining what to change.")
-        if run["status"] == PAUSED:
-            raise HarnessError("The build is paused. Resume it before deciding approvals.")
         notifications: list[dict] = []
         with self.store.tx() as conn:
             approval = self.store.get_approval(approval_id, conn)
             run = self._load(conn, approval["run_id"])
+            if run["status"] == PAUSED:
+                raise HarnessError("The build is paused. Resume it before deciding approvals.")
             if approval["status"] != "pending":
                 raise HarnessError(f"Approval {approval_id} is already {approval['status']}.")
+            before = run["status"]
+            triage = self._open_triage(run["data"])
+            nxt = self.pipeline.next_stage(stage.id)
+            if decision == "approve" and nxt.id == "done":
+                if triage:
+                    raise HarnessError("Approving the release finishes the build and would drop the feedback that "
+                                       "is waiting for triage. Send it back instead, or approve once it has been "
+                                       "routed.")
+                if before == ESCALATED:
+                    raise HarnessError("The build is escalated. Resume it before approving the release.")
             status = "approved" if decision == "approve" else "rejected"
             self.store.decide_approval(conn, approval_id, status, member.name, comment)
             event, _ = self._event(conn, run, f"approval_{status}", member, {"approval_id": approval_id,
-                                                                             "gate": stage.title, "comment": comment})
+                                                                             "gate": stage.title, "comment": comment,
+                                                                             **({"triage": True} if status == "rejected" else {})})
             if status == "approved":
-                self._enter_stage(conn, run, self.pipeline.next_stage(stage.id), member, notifications)
+                self._enter_stage(conn, run, nxt, member, notifications)
+                if before == ESCALATED:  # the decision stands; only a human resume lifts the escalation
+                    run["status"] = ESCALATED
+                elif triage:  # the waiting feedback is routed from the new stage
+                    if triage["resume_status"] != ESCALATED:
+                        triage["resume_status"] = run["status"]
+                    run["status"] = TRIAGE
             else:
-                run["data"].setdefault("feedback", []).append(
-                    {"gate": stage.id, "back_to": stage.on_reject, "by": member.name, "comment": comment, "at": now()}
-                )
-                self._invalidate_from(conn, run, stage.on_reject, f"approval_rejected#{event['id']}")
-                self._enter_stage(conn, run, self.pipeline.stage(stage.on_reject), member, notifications)
+                self._add_triage_item(conn, run, member, "approval_rejected", event["id"], comment,
+                                      self.pipeline.levels_before(stage.id),
+                                      self.pipeline.remediation_level(stage.on_reject), stage.id)
             self.store.update_run(conn, run)
         self._send(notifications)
         return {"status": run["status"], "current_stage": run["current_stage"]}
@@ -667,22 +726,167 @@ class Engine:
         return {"status": run["status"], "current_stage": run["current_stage"], "change_id": change["id"]}
 
     def _apply_change(self, conn, run: dict[str, Any], member: Member, text: str) -> dict[str, Any]:
-        """Record a change request and send the run back to the change-request stage (spec, then a new plan)."""
+        """Record a change request and hand it to triage, which picks the stage it goes back to."""
         if run["status"] in FINISHED:
             raise HarnessError("The run is finished. Start a new build for further changes.")
         if run["status"] == PAUSED:
             raise HarnessError("The build is paused. Resume it before requesting changes.")
-        pending = self.store.pending_approval(run["id"], conn)
-        if pending:
-            self.store.decide_approval(conn, pending["id"], "cancelled", member.name, "Superseded by a change request")
-        change = {"id": len(run["data"].get("change_requests", [])) + 1, "text": text, "by": member.name,
-                  "status": "open", "at": now()}
-        run["data"].setdefault("change_requests", []).append(change)
-        event, _ = self._event(conn, run, "change_requested", member, {"change_id": change["id"], "text": text})
-        target = self.pipeline.change_request_stage
-        self._invalidate_from(conn, run, target, f"change_requested#{event['id']}")
-        self._enter_stage(conn, run, self.pipeline.stage(target), member, [])
-        return change
+        event, _ = self._event(conn, run, "change_requested", member, {"text": text, "triage": True})
+        before_spec = self.pipeline.index(run["current_stage"]) <= self.pipeline.index(self.pipeline.remediation.scope)
+        levels = ["scope"] if before_spec else list(REMEDIATION_LEVELS)
+        self._add_triage_item(conn, run, member, "change_requested", event["id"], text, levels, "scope",
+                              "change_request")
+        return {"id": event["id"]}
+
+    # ------------------------------------------------------------ triage
+    @staticmethod
+    def _open_triage(data: dict[str, Any]) -> dict[str, Any] | None:
+        triages = data.get("triages") or []
+        return triages[-1] if triages and triages[-1]["status"] == "pending" else None
+
+    def _add_triage_item(self, conn, run: dict[str, Any], member: Member, source: str, ref: int, text: str | None,
+                         allowed: list[str], default: str, origin: str) -> None:
+        """Queue feedback for the triage agent; route it at once when there is nothing to decide."""
+        data = run["data"]
+        triage = self._open_triage(data)
+        # Escalated during an open triage: queue the item; only a human resume lifts the escalation.
+        queue_only = triage is not None and run["status"] == ESCALATED
+        if triage is None:
+            triages = data.setdefault("triages", [])
+            triage = {"id": f"tri-{len(triages) + 1}", "status": "pending", "items": [],
+                      "resume_status": run["status"], "started_at": now()}
+            triages.append(triage)
+        elif len(triage["items"]) >= MAX_TRIAGE_ITEMS:
+            raise HarnessError(f"{MAX_TRIAGE_ITEMS} pieces of feedback are already waiting for triage. "
+                               "Add more once they have been routed.")
+        triage["items"].append({
+            "id": len(triage["items"]) + 1, "source": source, "ref": f"{source}#{ref}", "origin": origin,
+            "text": mask_secrets((text or "").strip(), self.settings.secret_values())[:2000], "by": member.actor,
+            "allowed_levels": allowed, "default_level": default, "at": now()})
+        triage_on = self.pipeline.remediation.triage
+        if not triage_on or all(len(i["allowed_levels"]) == 1 for i in triage["items"]):
+            reason = "Triage is switched off: default route." if not triage_on else "Only one possible stage."
+            routes = [{"item_id": i["id"], "level": i["default_level"], "reason": reason} for i in triage["items"]]
+            self._apply_routes(conn, run, member, triage, routes, "harness")
+            return
+        if queue_only:
+            return
+        if run["status"] != TRIAGE:
+            run["status"] = TRIAGE
+            self._usage(run, TRIAGE).update(calls=0, errors=0)
+            self._event(conn, run, "triage_started", SYSTEM, {"triage_id": triage["id"]})
+
+    def _apply_routes(self, conn, run: dict[str, Any], member: Member | str, triage: dict[str, Any],
+                      routes: list[dict[str, Any]], routed_by: str) -> dict[str, Any]:
+        """Store every item where its level belongs and move the run back to the earliest of those stages."""
+        items = {i["id"]: i for i in triage["items"]}
+        if sorted(r["item_id"] for r in routes) != sorted(items):
+            raise HarnessError(f"Route every item of {triage['id']} exactly once (items "
+                               f"{', '.join(map(str, sorted(items)))}). Call get_run for the latest list.")
+        for r in routes:
+            allowed = items[r["item_id"]]["allowed_levels"]
+            if r["level"] not in allowed:
+                raise HarnessError(f"Item {r['item_id']} can only go to: {', '.join(allowed)}.")
+        known = self.settings.secret_values()
+        resolved = []
+        for r in sorted(routes, key=lambda r: r["item_id"]):
+            item, level = items[r["item_id"]], r["level"]
+            target = self.pipeline.remediation_stage(level)
+            self._send_back(run, item, level, target)
+            resolved.append({"item_id": item["id"], "source": item["source"], "level": level, "back_to": target,
+                             "reason": mask_secrets(" ".join(str(r.get("reason") or "").split()), known)[:300]})
+        earliest = min((r["back_to"] for r in resolved), key=self.pipeline.index)
+        moved_to = earliest if self.pipeline.index(earliest) < self.pipeline.index(run["current_stage"]) else None
+        # Routing never lifts an escalation: the owner resumes the run, from the new stage if it moved.
+        escalated = triage["resume_status"] == ESCALATED
+        status = ESCALATED if escalated else ACTIVE if moved_to else triage["resume_status"]
+        event, _ = self._event(conn, run, "feedback_routed", member, {
+            "triage_id": triage["id"], "routes": resolved, "moved_to": moved_to, "routed_by": routed_by,
+            "status": status})
+        if moved_to:
+            pending = self.store.pending_approval(run["id"], conn)
+            if pending:
+                self.store.decide_approval(conn, pending["id"], "cancelled",
+                                           member.name if isinstance(member, Member) else member,
+                                           "Superseded by feedback")
+            self._invalidate_from(conn, run, moved_to, f"feedback_routed#{event['id']}")
+            self._enter_stage(conn, run, self.pipeline.stage(moved_to), member, [])
+        run["status"] = status
+        triage.update(status="routed", result={"routes": resolved, "moved_to": moved_to, "routed_by": routed_by,
+                                               "status": run["status"], "at": now()})
+        for r in resolved:
+            METRICS.incr(f"triage.routed.{r['level']}")
+        duration = _ms_since(triage["started_at"])
+        if routed_by == "agent" and duration is not None:
+            METRICS.observe_ms("triage.duration", duration)
+        return {"triage_id": triage["id"], **triage["result"], "current_stage": run["current_stage"]}
+
+    def _send_back(self, run: dict[str, Any], item: dict[str, Any], level: str, target: str) -> None:
+        """Scope changes become change requests (closed by submit_spec); the rest is feedback for its stage."""
+        data = run["data"]
+        if level == "scope":
+            changes = data.setdefault("change_requests", [])
+            changes.append({"id": len(changes) + 1, "text": item["text"], "by": item["by"], "status": "open",
+                            "source": item["ref"], "at": now()})
+        else:
+            data.setdefault("feedback", []).append({
+                "gate": item["origin"], "back_to": target, "level": level, "by": item["by"],
+                "comment": item["text"] or None, "source": item["ref"], "at": now()})
+
+    def route_feedback(self, member: Member, run_id: str, triage_id: str,
+                       routes: list[dict[str, Any]]) -> dict[str, Any]:
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            triage = next((t for t in run["data"].get("triages") or [] if t["id"] == triage_id), None)
+            if triage is None:
+                raise HarnessError(f"Unknown triage '{triage_id}'. Call get_run for the current one.")
+            if triage["status"] == "routed":
+                return {"already_routed": True, "triage_id": triage_id, **triage["result"],
+                        "status": run["status"], "current_stage": run["current_stage"],
+                        "next_step": self.guidance(run)}
+            if run["status"] != TRIAGE:
+                raise HarnessError(f"Run is '{run['status']}', not in triage. {self._status_hint(run)}")
+            result = self._apply_routes(conn, run, member, triage, routes, "agent")
+            self.store.update_run(conn, run)
+        return {**result, "next_step": self.guidance(self.store.get_run(run_id))}
+
+    def fallback_route_feedback(self, run_id: str, triage_id: str, reason: str) -> dict[str, Any] | None:
+        """The harness gives every item of the open triage its default level (the triage agent took too long).
+        Returns None when there is nothing to route."""
+        with self.store.tx() as conn:
+            run = self._load(conn, run_id)
+            triage = self._open_triage(run["data"])
+            if run["status"] != TRIAGE or not triage or triage["id"] != triage_id:
+                return None
+            resolved = [{"item_id": i["id"], "level": i["default_level"], "reason": reason} for i in triage["items"]]
+            result = self._apply_routes(conn, run, SYSTEM, triage, resolved, "harness")
+            self.store.update_run(conn, run)
+        return result
+
+    def _triage_context(self, run: dict[str, Any]) -> dict[str, Any]:
+        data = run["data"]
+        triage = self._open_triage(data) or {}
+        spec, plan = current(data, "spec") or {}, current(data, "plan") or {}
+        checks = current(data, "checks") or {}
+        completed = self.store.find_events("checks_completed", run["id"])
+        changed = (completed[-1].get("payload") or {}).get("changed_files", []) if completed and checks else []
+        patch = next((r for r in checks.get("artifact_refs") or [] if r.endswith(".patch")), None)
+        diff = (self.read_artifact(run["id"], patch) or "") if patch and self.read_artifact else ""
+        diff = mask_secrets(diff, self.settings.secret_values())
+        context = {
+            "id": triage.get("id"), "stage": run["current_stage"],
+            "items": [{k: i[k] for k in ("id", "source", "origin", "text", "by", "allowed_levels")}
+                      for i in triage.get("items", [])],
+            "levels": {lvl: self.pipeline.remediation_stage(lvl) for lvl in REMEDIATION_LEVELS},
+            "spec": {"path": spec.get("path"), "acceptance_criteria": spec.get("acceptance_criteria", [])},
+            "plan": {"path": plan.get("path"), "tasks_path": plan.get("tasks_path"), "tasks": plan.get("tasks", [])},
+            "branch": run["branch"], "base_branch": run["base_branch"], "feature_dir": self._feature_dir(run["id"]),
+            "constitution": CONSTITUTION_PATH if self._triage_speckit(run) else None,
+            "checked_sha": checks.get("sha"), "changed_files": changed[:50],
+            "diff": diff[:MAX_TRIAGE_DIFF_CHARS], "diff_truncated": len(diff) > MAX_TRIAGE_DIFF_CHARS,
+            "pull_request": data.get("pull_request"),
+        }
+        return {"triage": {k: v for k, v in context.items() if v}}
 
     # ---------------------------------------------------------- discussion
     def _require_owner(self, member: Member, run_id: str, action: str) -> dict[str, Any]:
@@ -784,16 +988,18 @@ class Engine:
             self.store.update_run(conn, run)
         return meta
 
-    def escalate(self, actor: Member | str, run_id: str, reason: str) -> None:
+    def escalate(self, actor: Member | str, run_id: str, reason: str) -> bool:
+        """Returns False when the run was already escalated, paused or finished (nothing changed)."""
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             if run["status"] in (ESCALATED, PAUSED, *FINISHED):
-                return
+                return False
             run["status"] = ESCALATED
             self._event(conn, run, "run_escalated", actor, {"reason": reason[:2000]})
             self.store.update_run(conn, run)
         self.notifier.notify(key=f"{run_id}:escalated:{secrets.token_hex(3)}", run_id=run_id,
                              title="Build needs help", text=f"'{run['title']}' stopped: {reason[:300]}")
+        return True
 
     def resume(self, member: Member, run_id: str, note: str = "") -> dict[str, Any]:
         self._require(member, "resume_run", "resume a build", run_id)
@@ -801,13 +1007,19 @@ class Engine:
             run = self._load(conn, run_id)
             if run["status"] != ESCALATED:
                 raise HarnessError("Only escalated runs can be resumed.")
-            run["status"] = ACTIVE
-            usage = run["data"].get("usage", {}).get(run["current_stage"])
+            # Decisions taken while escalated (e.g. an approved gate) may have moved the run on.
+            baseline = WAITING if self.store.pending_approval(run_id, conn) else ACTIVE
+            triage = self._open_triage(run["data"])
+            if triage:
+                triage["resume_status"] = baseline
+            run["status"] = TRIAGE if triage else baseline
+            usage = run["data"].get("usage", {}).get(self._budget(run)[0])
             if usage:  # a human resumed the run: new budget and error allowance for this stage
                 usage.update(calls=0, errors=0)
             run["data"]["checks_failed_attempts"] = 0
             run["data"]["security_failed_rounds"] = 0
-            self._event(conn, run, "run_resumed", member, {"note": note[:1000]})
+            run["data"]["review_send_backs"] = 0
+            self._event(conn, run, "run_resumed", member, {"note": note[:1000], "status": run["status"]})
             self.store.update_run(conn, run)
         return {"status": run["status"], "current_stage": run["current_stage"]}
 
@@ -816,7 +1028,7 @@ class Engine:
         self._require_owner(member, run_id, "pause the build")
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
-            if run["status"] not in (ACTIVE, WAITING):
+            if run["status"] not in (ACTIVE, WAITING, TRIAGE):
                 raise HarnessError(f"Only a build in progress can be paused; this one is {run['status']}.")
             run["data"]["paused_from"] = run["status"]
             run["status"] = PAUSED
@@ -845,12 +1057,24 @@ class Engine:
             pending = self.store.pending_approval(run_id, conn)
             if pending:
                 self.store.decide_approval(conn, pending["id"], "cancelled", member.name, "Build terminated")
+            triage = self._open_triage(run["data"])
+            if triage:
+                triage.update(status="cancelled", cancelled_at=now())
+            run["data"].pop("paused_from", None)
             run["status"] = CANCELLED
             self._event(conn, run, "run_cancelled", member, {"reason": reason.strip()[:1000]})
             self.store.update_run(conn, run)
         return {"status": run["status"], "current_stage": run["current_stage"]}
 
     # ------------------------------------------------------- stage results
+    def scan_context(self, run_id: str) -> dict[str, Any]:
+        """The run, checked to be in the repo scan (before the repo is cloned)."""
+        run = self.store.get_run(run_id)
+        if not run:
+            raise HarnessError(f"Unknown run '{run_id}'.")
+        self._require_stage(run, "repo_profile")
+        return run
+
     def save_repo_profile(self, member: Member, run_id: str, profile: dict[str, Any], sha: str) -> None:
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
@@ -1070,6 +1294,8 @@ class Engine:
         """Live progress of a check attempt (checks_started, check_step); the outcome is recorded by record_checks."""
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
+            if run["status"] != ACTIVE:  # paused or terminated while the checks were running
+                return
             self._event(conn, run, type, member, payload)
 
     def record_checks(self, member: Member, run_id: str, sha: str, outcome: dict[str, Any]) -> dict[str, Any]:
@@ -1222,6 +1448,7 @@ class Engine:
             f"{e['ac_id']}: UI check failed ({e['method']}){': ' + e['note'] if e.get('note') else ''}"
             for e in ui_evidence if e["result"] == "fail"]
         passed = all(checklist[k] for k in required) and all(e["result"] == "pass" for e in ui_evidence)
+        escalate_reason = None
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
             self._require_stage(run, "review_passed")
@@ -1232,18 +1459,22 @@ class Engine:
                 raise HarnessError(f"ui_evidence names unknown acceptance criteria: {unknown}. Use ids from the spec.")
             review = self._append_version(run, "review", {"passed": passed, "checklist": checklist,
                                                           "findings": findings[:50], "ui_evidence": ui_evidence})
-            event, _ = self._event(conn, run, "review_passed" if passed else "review_failed", member, review)
+            event, _ = self._event(conn, run, "review_passed" if passed else "review_failed", member,
+                                   review if passed else {**review, "triage": True})
             if not passed:
-                # Send the work back to the build stage to fix the findings.
-                build_stage = next((s for s in self.pipeline.stages if s.id == "build"), None)
-                if build_stage:
-                    run["data"].setdefault("feedback", []).append(
-                        {"gate": "review", "back_to": "build", "by": member.actor,
-                         "comment": "; ".join(findings)[:2000], "at": now()})
-                    self._invalidate_from(conn, run, "build", f"review_failed#{event['id']}")
-                    self._enter_stage(conn, run, build_stage, member, [])
+                sent = run["data"]["review_send_backs"] = run["data"].get("review_send_backs", 0) + 1
+                self._add_triage_item(conn, run, member, "review_failed", event["id"], "; ".join(findings),
+                                      list(REMEDIATION_LEVELS), "code", "review")
+                limit = self.pipeline.remediation.max_review_send_backs
+                if sent > limit:
+                    escalate_reason = (f"The AI review failed {sent} times (limit {limit}). A human must check the "
+                                       "findings; resuming hands them to triage.")
             self.store.update_run(conn, run)
-            return {"passed": passed, "current_stage": run["current_stage"], "next_step": self.guidance(run)}
+        if escalate_reason:
+            self.escalate(SYSTEM, run_id, escalate_reason)
+        run = self.store.get_run(run_id)
+        return {"passed": passed, "current_stage": run["current_stage"], "status": run["status"],
+                "next_step": self.guidance(run)}
 
     def record_pull_request(self, member: Member, run_id: str, url: str, number: int) -> dict[str, Any]:
         if not re.match(r"^https://[^\s]+/pull/\d+$", url):
@@ -1264,4 +1495,6 @@ class Engine:
     def note(self, member: Member, run_id: str, message: str) -> None:
         with self.store.tx() as conn:
             run = self._load(conn, run_id)
+            if run["status"] == CANCELLED:
+                raise HarnessError(self._status_hint(run))
             self._event(conn, run, "agent_note", member, {"message": message[:2000]})

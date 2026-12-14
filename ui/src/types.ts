@@ -1,4 +1,4 @@
-export type RunStatus = "active" | "waiting_approval" | "escalated" | "paused" | "completed" | "cancelled";
+export type RunStatus = "active" | "waiting_approval" | "escalated" | "paused" | "completed" | "cancelled" | "triage";
 export type SuggestionStatus = "proposed" | "in_progress" | "approved" | "rejected";
 export type SuggestionDecision = Exclude<SuggestionStatus, "proposed">;
 export type DiscussionKind = "comment" | "suggestion";
@@ -198,9 +198,27 @@ export interface Run extends RunBase {
     security?: SecurityEntry[];
     security_baseline?: { sha: string; counts: SeverityCounts; scan_durations?: Partial<Record<"open_source" | "code", number>>; artifact_ref?: string | null };
     review?: ReviewEntry[];
-    feedback?: { gate?: string; back_to: string; by: string; comment: string | null; at?: string; addressed?: boolean }[];
+    feedback?: { gate?: string; back_to: string; level?: string; by: string; comment: string | null; at?: string; addressed?: boolean }[];
     change_requests?: { id: number; text: string; by: string; status: string; at: string }[];
+    triages?: Triage[];
   };
+}
+
+export type RemediationLevel = "scope" | "tasks" | "code";
+
+export interface TriageItem {
+  id: number;
+  source: string;
+  text: string;
+  by: string;
+  allowed_levels: RemediationLevel[];
+  default_level: RemediationLevel;
+}
+
+export interface Triage {
+  id: string;
+  status: "pending" | "routed" | "cancelled";
+  items: TriageItem[];
 }
 
 export interface StartRunInput {
@@ -227,6 +245,8 @@ export interface PreviewInfo {
   url?: string;
   expires_in?: number;
   mocks?: number;
+  /** Pages are limited to the ones this build changed. */
+  scoped?: boolean;
 }
 
 export interface Approval {

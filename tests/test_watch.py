@@ -7,7 +7,7 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 from test_api_and_checks import mcp_call
-from test_workflow import to_gate_plan
+from test_workflow import route, to_gate_plan
 
 from harness import views
 from harness.api import create_app
@@ -150,10 +150,13 @@ def test_run_with_open_scope_questions_waits_for_answers(client, engine, people)
     assert res["run"]["id"] == run_id and res["waiting_answers"] == []
 
 
-def test_rejected_gate_returns_the_run_at_the_earlier_stage(client, engine, people):
+def test_rejected_gate_returns_the_run_for_triage_then_at_the_earlier_stage(client, engine, people):
     gated = new_run(engine, people["asha_agent"])
     to_gate_plan(engine, people, gated)
     engine.decide(people["asha"], engine.store.pending_approval(gated)["id"], "reject", "Split T2")
+    res = wait(client)
+    assert res["run"]["id"] == gated and res["run"]["status"] == "triage"
+    route(engine, people["asha_agent"], gated, "tasks")
     res = wait(client)
     assert res["run"]["id"] == gated and res["run"]["current_stage"] == "plan"
 
@@ -218,7 +221,7 @@ def test_conductor_describes_watch_mode():
     text = (ROOT_DIR / ".github" / "agents" / "conductor.agent.md").read_text(encoding="utf-8")
     watch = text[text.index("## Watch mode"):text.index("## Rules")]
     for phrase in ("wait_for_work", "one run at a time", "waiting_approval", "escalated", "completed",
-                   "waiting_answers", "one watch chat per person", "cancelled"):
+                   "waiting_answers", "one watch chat per person", "cancelled", "triage"):
         assert phrase in watch
 
 
@@ -316,6 +319,55 @@ def test_pause_endpoints_check_owner_and_state(client, engine, people):
     assert unpause.status_code == 400
     engine.cancel(people["asha"], run_id)
     assert client.post(f"/api/runs/{run_id}/pause", headers={"Authorization": "Bearer brh_asha"}).status_code == 400
+
+
+def test_triage_runs_can_be_paused_and_only_the_triage_agent_routes_them(client, engine, people):
+    run_id = new_run(engine, people["asha_agent"])
+    to_gate_plan(engine, people, run_id)
+    engine.decide(people["asha"], engine.store.pending_approval(run_id)["id"], "reject", "Split T2")
+    owner = {"Authorization": "Bearer brh_asha"}
+    assert client.post(f"/api/runs/{run_id}/pause", headers=owner).json()["status"] == "paused"
+    assert wait(client)["run"] is None
+    assert client.post(f"/api/runs/{run_id}/unpause", headers=owner, json={}).json()["status"] == "triage"
+    assert wait(client)["run"]["id"] == run_id
+
+    body = {"routes": [{"item_id": 1, "level": "tasks", "reason": "Only the tasks change"}]}
+    res = client.post(f"/api/runs/{run_id}/triage/tri-1/routes", headers=owner, json=body)
+    assert res.status_code in (404, 405)
+    assert engine.store.get_run(run_id)["status"] == "triage"
+
+
+def test_agent_tools_respect_paused_and_terminated_runs(client, engine, people):
+    run_id = new_run(engine, people["asha_agent"])
+    engine.advance(people["asha_agent"], run_id, "intake")
+    engine.pause(people["asha"], run_id)
+    res = mcp_call(client, "bra_asha", "tools/call", {"name": "scan_repo", "arguments": {"run_id": run_id}})
+    result = res.json()["result"]
+    assert result["isError"] and "paused" in result["content"][0]["text"]
+    assert not (engine.settings.workspaces_dir / run_id).exists()
+    assert call(client, "bra_asha", "escalate", run_id=run_id, reason="Stuck").startswith("Not escalated")
+
+    engine.cancel(people["asha"], run_id)
+    res = mcp_call(client, "bra_asha", "tools/call", {"name": "log_progress",
+                                                      "arguments": {"run_id": run_id, "message": "Still here"}})
+    assert res.json()["result"]["isError"]
+
+
+def test_clarifications_wait_for_feedback_in_triage(client, engine, people):
+    run_id = new_run(engine, people["asha_agent"])
+    with engine.store.tx() as conn:
+        run = engine.store.get_run(run_id, conn)
+        run.update(current_stage="scope", status="escalated")
+        run["data"]["scope"] = {"rounds_used": 1, "decision": "ask", "answers": [], "assumptions": [],
+                                "open_questions": [{"id": "q1", "text": "Which?", "checklist_item": "what",
+                                                    "options": ["Basic", "Scientific"], "recommended": "Basic"}]}
+        run["data"]["triages"] = [{"id": "tri-1", "status": "pending", "items": [], "resume_status": "active",
+                                   "started_at": "2026-01-01T00:00:00+00:00"}]
+        engine.store.update_run(conn, run)
+    res = client.post(f"/api/runs/{run_id}/clarifications", headers={"Authorization": "Bearer brh_asha"},
+                      json={"answers": [{"question_id": "q1", "answer": "Basic"}]})
+    assert res.status_code == 400 and "triage" in res.json()["error"]
+    assert engine.store.get_run(run_id)["status"] == "escalated"
 
 
 def test_reports_show_a_paused_build():

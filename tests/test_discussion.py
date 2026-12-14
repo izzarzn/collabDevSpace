@@ -112,8 +112,9 @@ def test_only_the_owner_decides_and_approval_rebuilds_the_plan(client):
 
     assert client.post(decision, headers=ASHA, json={"decision": "in_progress"}).json()["item"]["status"] == "in_progress"
     res = client.post(decision, headers=ASHA, json={"decision": "approved"}).json()
-    assert res["item"]["status"] == "approved" and res["current_stage"] == "spec"
+    assert res["item"]["status"] == "approved" and res["current_stage"] == "intake"  # before spec: no triage needed
     view = client.get(f"/api/runs/{run_id}", headers=PRIYA).json()
+    assert view["run"]["status"] == "active"
     assert "Add a tooltip" in view["run"]["data"]["change_requests"][0]["text"]
     assert client.post(decision, headers=ASHA, json={"decision": "rejected", "note": "x"}).status_code == 400
 

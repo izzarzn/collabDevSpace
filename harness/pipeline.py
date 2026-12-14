@@ -21,10 +21,15 @@ HARNESS_TOOLS = (
     "start_run", "get_run", "list_runs", "scan_repo", "save_conventions", "assess_scope", "record_clarifications",
     "submit_spec", "submit_plan", "advance_stage", "wait_for_approval", "run_quality_checks", "submit_security_scan",
     "submit_review", "record_pull_request", "log_progress", "escalate", "retrieve_feature_context",
-    "save_feature_context",
+    "save_feature_context", "route_feedback",
     "wait_for_work",
 )
+# Allowed only while a run is in triage, never in a stage.
+TRIAGE_TOOL = "route_feedback"
+REMEDIATION_LEVELS = ("scope", "tasks", "code")
 SPECKIT_COMMANDS = ("constitution", "specify", "clarify", "plan", "tasks", "analyze", "checklist", "implement")
+# Triage has no edit or terminal access, so it may only apply read-only Spec Kit commands.
+TRIAGE_SPECKIT_COMMANDS = ("analyze",)
 SCAN_TYPES = ("open_source", "code")
 
 
@@ -98,6 +103,19 @@ class PolicyRules(BaseModel):
     max_output_chars: int = Field(2000, ge=200)
 
 
+class RemediationRules(BaseModel):
+    """Where feedback goes, by what it changes."""
+    triage: bool = True
+    # Route still-waiting feedback with its default level after this many seconds (0 = never).
+    fallback_seconds: int = Field(0, ge=0)
+    speckit: list[str] = Field(default_factory=list)
+    scope: str = "spec"
+    tasks: str = "plan"
+    code: str = "build"
+    triage_tool_budget: int = Field(12, ge=1)
+    max_review_send_backs: int = Field(3, ge=0)
+
+
 class AgentPolicy(BaseModel):
     """Least-privilege tool set of one Copilot agent: built-in tools and MCP server names."""
     tools: list[str] = Field(default_factory=list)
@@ -107,7 +125,7 @@ class AgentPolicy(BaseModel):
 class Pipeline(BaseModel):
     name: str
     stages: list[StageDef]
-    change_request_stage: str
+    remediation: RemediationRules = RemediationRules()
     scope: ScopeRules = ScopeRules()
     checks: CheckRules = CheckRules()
     security: SecurityRules = SecurityRules()
@@ -115,6 +133,15 @@ class Pipeline(BaseModel):
     policies: PolicyRules = PolicyRules()
     agents: dict[str, AgentPolicy] = Field(default_factory=dict)
     roles: dict[str, list[Permission]]
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_legacy_keys(cls, data: object) -> object:
+        if isinstance(data, dict) and "change_request_stage" in data:
+            raise ValueError("change_request_stage was replaced by remediation.scope (see pipeline.yaml remediation)")
+        if isinstance(data, dict) and "auto_triage" in (data.get("remediation") or {}):
+            raise ValueError("remediation.auto_triage was removed: the triage agent routes feedback")
+        return data
 
     @model_validator(mode="after")
     def _validate(self) -> "Pipeline":
@@ -133,8 +160,20 @@ class Pipeline(BaseModel):
                     raise ValueError(f"preview gate '{stage.id}' must come after the quality checks")
             elif stage.preview:
                 raise ValueError(f"stage '{stage.id}': only gates can have preview")
-        if self.change_request_stage not in ids or self.stage(self.change_request_stage).gate:
-            raise ValueError("change_request_stage must be a non-gate stage")
+        targets = [self.remediation_stage(level) for level in REMEDIATION_LEVELS]
+        if any(t not in ids or self.stage(t).gate for t in targets):
+            raise ValueError("remediation scope, tasks and code must be non-gate stages")
+        if [ids.index(t) for t in targets] != sorted(ids.index(t) for t in targets):
+            raise ValueError("remediation stages must follow the pipeline order: scope, tasks, code")
+        for stage in self.stages:
+            if stage.gate and stage.on_reject not in targets:
+                raise ValueError(f"gate '{stage.id}' on_reject must be one of the remediation stages")
+            if TRIAGE_TOOL in stage.tools:
+                raise ValueError(f"stage '{stage.id}' cannot allow '{TRIAGE_TOOL}': it is only for triage")
+        for command in self.remediation.speckit:
+            if command not in TRIAGE_SPECKIT_COMMANDS:
+                raise ValueError(f"remediation.speckit can only use {', '.join(TRIAGE_SPECKIT_COMMANDS)}, "
+                                 f"not '{command}': triage is read-only")
         for item in self.scope.required_checks:
             if item not in CHECKLIST_ITEMS:
                 raise ValueError(f"unknown scope check '{item}'")
@@ -151,6 +190,8 @@ class Pipeline(BaseModel):
         for tool in policy_tools:
             if tool not in HARNESS_TOOLS:
                 raise ValueError(f"policies name unknown tool '{tool}'")
+            if tool == TRIAGE_TOOL:
+                raise ValueError(f"policies cannot allow '{TRIAGE_TOOL}': it is only for triage")
         return self
 
     def allowed_tools(self, stage_id: str) -> list[str]:
@@ -160,6 +201,21 @@ class Pipeline(BaseModel):
 
     def tool_budget(self, stage_id: str) -> int:
         return self.stage(stage_id).tool_budget or self.policies.default_tool_budget
+
+    def triage_tools(self) -> list[str]:
+        return [*self.policies.always_allowed_tools, TRIAGE_TOOL]
+
+    def remediation_stage(self, level: str) -> str:
+        return getattr(self.remediation, level)
+
+    def remediation_level(self, stage_id: str) -> str:
+        """The latest level that sends work back to this stage."""
+        return next(lvl for lvl in reversed(REMEDIATION_LEVELS) if self.remediation_stage(lvl) == stage_id)
+
+    def levels_before(self, stage_id: str) -> list[str]:
+        """Levels whose stage comes before this one."""
+        at = self.index(stage_id)
+        return [lvl for lvl in REMEDIATION_LEVELS if self.index(self.remediation_stage(lvl)) < at]
 
     def stage(self, stage_id: str) -> StageDef:
         for s in self.stages:

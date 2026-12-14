@@ -366,6 +366,23 @@ def test_check_policies_reasons_and_step_events(tmp_path: Path):
     assert run_checks(tmp_path, removed, CheckRules(optional=[], required_if_detected=[]), [], on_event=broken)["passed"]
 
 
+def test_checks_stop_between_steps_when_asked(tmp_path: Path):
+    (tmp_path / "ok.py").write_text("print('ok')\n")
+    py = sys.executable
+    profile = {"install": None, "commands": {"build": [py, "ok.py"], "test": [py, "ok.py"]}}
+    asked: list[int] = []
+
+    def stop_after_build() -> bool:
+        asked.append(1)
+        return len(asked) > 2  # before install, before build: go on; before test: stop
+
+    outcome = run_checks(tmp_path, profile, CheckRules(optional=[], required_if_detected=[]), [],
+                         should_stop=stop_after_build)
+    assert outcome["stopped"] and not outcome["passed"] and "paused or terminated" in outcome["summary"]
+    assert [r["name"] for r in outcome["results"]] == ["build"]
+    assert "stopped" not in run_checks(tmp_path, profile, CheckRules(optional=[], required_if_detected=[]), [])
+
+
 def test_check_rules_reject_duplicate_names():
     with pytest.raises(ValueError, match="only once"):
         CheckRules(required=["build", "lint"])

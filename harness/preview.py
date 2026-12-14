@@ -8,12 +8,16 @@ Works for static sites and single-page apps (Angular, React, Vue):
 - The page runs in a sandbox (opaque origin). A small script injected first gives it in-memory
   `localStorage`/`sessionStorage` (optionally seeded, e.g. a demo login) and answers API calls from
   demo data (mocks), so dashboards show realistic dummy data without a backend.
+- Only the build's own pages are listed: a page whose file, or any file in its folder, changed between the
+  base commit and the checked commit. No match means no preview; if the diff cannot be read, all pages are listed.
+  Built apps (changes in `src/`, pages in `dist/`) list their routes with `only_routes`.
 
 `.buildroom/preview.json` (optional, committed on the run branch, synthetic data only):
 {
   "root": "dist/my-app/browser",          # build folder, relative to the repo
   "entry": "/dashboard",                   # route opened first
   "routes": ["/dashboard", "/employees"],  # routes listed in the page picker
+  "only_routes": true,                     # list just these routes (skips page scan and diff matching)
   "storage": {"localStorage": {"token": "demo"}},
   "mocks": [{"method": "GET", "url": "*/api/employees*", "status": 200, "delay_ms": 300, "body": [...]}]
 }
@@ -27,12 +31,14 @@ import re
 import secrets
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import quote
 
-from .repo import head_sha
+from .policy import HarnessError
+from .repo import capture_changed_files, head_sha
 
 LINK_TTL_SECONDS = 3600
 HEAD_CHECK_SECONDS = 5
@@ -138,6 +144,8 @@ def _load_config(workspace: Path) -> tuple[dict[str, Any], str | None]:
     for key in ("root", "entry"):
         if isinstance(raw.get(key), str):
             config[key] = raw[key]
+    if isinstance(raw.get("only_routes"), bool):
+        config["only_routes"] = raw["only_routes"]
     return config, None
 
 
@@ -175,15 +183,41 @@ def _find_root(workspace: Path) -> Path | None:
     return None
 
 
-def _pages(root: Path, config: dict[str, Any]) -> list[str]:
-    pages = [r.strip("/") or "index.html" for r in config.get("routes", [])]
+def _routes(config: dict[str, Any]) -> list[str]:
+    return list(dict.fromkeys(r.strip("/") or "index.html" for r in config.get("routes", [])))
+
+
+def _pages(root: Path, config: dict[str, Any], keep: Callable[[str], bool] | None = None) -> list[str]:
+    pages = [p for p in _routes(config) if keep is None or keep(p)]
     for f in sorted(root.rglob("*.html")):
-        rel = f.relative_to(root).as_posix()
-        if not any(p.startswith(".") or p in SKIP_DIRS for p in rel.split("/")) and rel not in pages:
-            pages.append(rel)
         if len(pages) >= MAX_PAGES:
             break
-    return pages
+        rel = f.relative_to(root).as_posix()
+        if (not any(p.startswith(".") or p in SKIP_DIRS for p in rel.split("/")) and rel not in pages
+                and (keep is None or keep(rel))):
+            pages.append(rel)
+    return pages[:MAX_PAGES]
+
+
+def _changed_paths(workspace: Path, run: dict[str, Any], sha: str) -> set[str] | None:
+    """Repo paths the build changed (base...sha), or None when the diff cannot be read."""
+    base = ((run.get("data") or {}).get("repo_profile") or {}).get("base_sha")
+    if not base and run.get("base_branch"):
+        base = f"origin/{run['base_branch']}"
+    if not base:
+        return None
+    try:
+        files = capture_changed_files(workspace, base, sha)
+    except HarnessError:
+        return None
+    return {p for f in files for p in (f["path"], f.get("from")) if p}
+
+
+def _in_build(page: str, prefix: str, changed: set[str]) -> bool:
+    """The page file changed, or a file in its folder did (pages at the repo root need their own file)."""
+    path = prefix + page
+    folder = PurePosixPath(path).parent.as_posix()
+    return path in changed or (folder != "." and any(c.startswith(folder + "/") for c in changed))
 
 
 # Scales fixed-width pages (e.g. a 1440px design) down to the frame width; only vertical scrolling remains.
@@ -236,8 +270,21 @@ class PreviewServer:
                 return {"available": False, "sha": sha,
                         "reason": "No built UI found (no index.html in dist, build or out). Make sure the "
                                   "repo has a build script, or set \"root\" in " + CONFIG_PATH + "."}
-        pages = _pages(root, config)
-        entry = (config.get("entry") or "").strip("/") or ("index.html" if "index.html" in pages or not pages else pages[0])
+        if config.get("only_routes") and config["routes"]:
+            pages, scoped = _routes(config), True
+        else:
+            changed = _changed_paths(workspace, run, sha)
+            scoped = changed is not None
+            rel = root.relative_to(workspace).as_posix()
+            prefix = "" if rel == "." else rel + "/"
+            pages = _pages(root, config, None if changed is None else lambda p: _in_build(p, prefix, changed))
+            if scoped and not pages:
+                reason = "This build did not change any UI pages."
+                if prefix:
+                    reason += f' For a built app, list its routes with "only_routes": true in {CONFIG_PATH}.'
+                return {"available": False, "sha": sha, "reason": reason}
+        wanted = (config.get("entry") or "").strip("/")
+        entry = wanted if wanted in pages else ("index.html" if "index.html" in pages or not pages else pages[0])
         token = secrets.token_urlsafe(24)
         now = time.time()
         with self._lock:
@@ -250,7 +297,7 @@ class PreviewServer:
         return {
             "available": True, "sha": sha, "root": root.relative_to(workspace).as_posix() or ".",
             "pages": pages, "entry": entry, "url": f"/preview/{token}/", "expires_in": LINK_TTL_SECONDS,
-            "mocks": len(config.get("mocks", [])),
+            "mocks": len(config.get("mocks", [])), "scoped": scoped,
         }
 
     def _link(self, token: str) -> _Link:

@@ -106,8 +106,23 @@ stages:
   - id: done
     title: Done
 
-# Where a change request sends the build back to.
-change_request_stage: spec
+# Where feedback (gate rejection, change request, approved suggestion, failed review) sends the build back to.
+# The triage agent reads the feedback and picks a level per item: scope -> spec, tasks -> plan, code -> build.
+# The harness only moves a build backwards; feedback for a later stage waits there.
+remediation:
+  # false: no triage agent; gates use on_reject, change requests go to scope and failed reviews to code.
+  triage: true
+  # Spec Kit commands the triage agent applies read-only (no scripts, no edits); only analyze is allowed.
+  speckit: [analyze]
+  # Feedback still waiting after this many seconds takes its default level (0 = wait for the triage agent).
+  fallback_seconds: 120
+  scope: spec
+  tasks: plan
+  code: build
+  # Build Room tool calls per triage (the Conductor's status checks during triage count too).
+  triage_tool_budget: 12
+  # Failed AI reviews sent back per run before the run is escalated to a human.
+  max_review_send_backs: 3
 
 # Gates are approved or rejected by the builder who started the build (role checks still apply,
 # agents can never approve, and every decision is recorded in the event log).
@@ -202,6 +217,9 @@ agents:
   reviewer:
     tools: [search, runCommands]
     mcp: [buildroom, sonarqube, playwright]
+  triage:
+    tools: [search]
+    mcp: [buildroom, figma]
   releaser:
     tools: [runCommands, search]
     mcp: [buildroom, github, atlassian-mcp-server]

@@ -10,6 +10,8 @@ on `<feature_dir>/tasks.md` (see copilot-instructions for how), with the Build R
    the commands. Read `<feature_dir>/tasks.md`; do not re-read spec.md and plan.md unless something is unclear.
    If `next_step` contains feedback (from the review or a rejected UI preview), fix exactly that first, with a
    test where it changes behaviour, and commit it as `[<run-id>] fix: <short summary of the feedback>`.
+   Triage already sent the feedback here because it fits the approved spec and plan: do not escalate it as a
+   scope change. If `next_step` says feedback is being triaged, stop and return to the Conductor.
 2. Switch to the run's branch: `git fetch origin`, then `git switch <branch>` if it exists, otherwise
    `git switch -c <branch> origin/<base_branch>`. Never work on the base branch.
 3. `implement` may stop to ask about incomplete checklists: do not ask. A human approved the spec and plan.

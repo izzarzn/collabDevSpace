@@ -22,6 +22,7 @@ const RUN_STATUS: Record<RunStatus, { label: string; tone: Tone }> = {
   paused: { label: "Paused", tone: "neutral" },
   completed: { label: "Completed", tone: "success" },
   cancelled: { label: "Terminated", tone: "neutral" },
+  triage: { label: "Routing feedback", tone: "info" },
 };
 
 const SUGGESTION_STATUS: Record<SuggestionStatus, { label: string; tone: Tone }> = {

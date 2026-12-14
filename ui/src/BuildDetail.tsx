@@ -150,7 +150,7 @@ function PauseButton({ view, me }: { view: RunView; me: Me }) {
       refresh();
     },
   });
-  const canToggle = paused || view.run.status === "active" || view.run.status === "waiting_approval";
+  const canToggle = paused || ["active", "waiting_approval", "triage"].includes(view.run.status);
   if (!canToggle || view.run.owner !== me.name) return null;
   const close = () => { setOpen(false); resume.reset(); };
   return (

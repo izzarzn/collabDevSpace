@@ -9,7 +9,7 @@ import json
 import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import anyio
 from mcp.server.mcpserver import Context, MCPServer
@@ -25,7 +25,7 @@ from .policy import HarnessError, Member, mask_secrets
 from .repo import SAFE_SHA, detect_profile, sync_workspace, validate_repo_url
 from .run_store import RunStore
 from .scope import AcceptanceCriterion, Analysis, Question, Task
-from .workflow import ACTIVE, WAITING, Engine, versions
+from .workflow import ACTIVE, MAX_TRIAGE_ITEMS, TRIAGE, WAITING, Engine, versions
 
 log = logging.getLogger("buildroom.mcp")
 
@@ -82,6 +82,14 @@ MAX_SCAN_REPORT_CHARS = 200_000
 class ContextFile(BaseModel):
     path: str = Field(max_length=300, description="Repo-relative path, e.g. src/app.js")
     why: str = Field("", max_length=200, description="Why it matters for the idea (one short phrase)")
+
+
+class FeedbackRoute(BaseModel):
+    item_id: int = Field(ge=1, description="Item id from context.triage.items")
+    level: Literal["scope", "tasks", "code"] = Field(
+        description="scope: acceptance criteria or feature boundaries change (spec); tasks: the plan or tasks "
+                    "change, the criteria stay (plan); code: the implementation must change (build)")
+    reason: str = Field(min_length=3, max_length=300, description="Why this level, one line")
 
 
 def _member(ctx: Context) -> Member:
@@ -197,27 +205,30 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
     @mcp.tool()
     async def wait_for_work(ctx: Context, timeout_seconds: int = 45,
                             skip_run_ids: list[str] | None = None) -> dict[str, Any]:
-        """Watch mode: wait until one of your builds needs an agent (status active) and return the oldest one.
-        Runs waiting for approval, escalated, completed or terminated (cancelled) are not returned; waiting and
-        escalated runs come back once a human approves, rejects or resumes them. skip_run_ids: active runs to leave
-        alone for now. Runs whose scope questions are still unanswered are listed in waiting_answers and come
-        back once the answers are recorded (for example on the dashboard). When run is null, call it again."""
+        """Watch mode: wait until one of your builds needs an agent (status active, or triage for the triage agent)
+        and return the oldest
+        one. Runs waiting for approval, escalated, paused, completed or terminated (cancelled) are not returned;
+        waiting, escalated and paused runs come back once a human approves, rejects or resumes them. skip_run_ids:
+        runs to leave alone for now. Runs whose scope questions are still unanswered are listed in waiting_answers
+        and come back once the answers are recorded (for example on the dashboard). When run is null, call it again."""
         member = _member(ctx)
         skip = set((skip_run_ids or [])[:100])
         deadline = anyio.current_time() + max(1, min(timeout_seconds, 55))
 
         def needs_answers(r: dict[str, Any]) -> bool:
-            return r["current_stage"] == "scope" and bool(r["data"].get("scope", {}).get("open_questions"))
+            return (r["status"] == ACTIVE and r["current_stage"] == "scope"
+                    and bool(r["data"].get("scope", {}).get("open_questions")))
 
         while True:
-            runs = engine.store.owner_runs_in_status(member.name, (ACTIVE, WAITING))
-            ready = [r for r in runs if r["status"] == ACTIVE and r["id"] not in skip and not needs_answers(r)]
+            runs = engine.store.owner_runs_in_status(member.name, (ACTIVE, TRIAGE, WAITING))
+            ready = [r for r in runs if r["status"] in (ACTIVE, TRIAGE) and r["id"] not in skip
+                     and not needs_answers(r)]
             remaining = deadline - anyio.current_time()
             if ready or remaining <= 0:
                 break
             await anyio.sleep(min(2, remaining))
         waiting = [r["id"] for r in runs if r["status"] == WAITING]
-        answers = [r["id"] for r in runs if r["status"] == ACTIVE and needs_answers(r)]
+        answers = [r["id"] for r in runs if needs_answers(r)]
         if not ready:
             return {"run": None, "queued": 0, "waiting_approval": waiting, "waiting_answers": answers,
                     "next_step": "No build needs an agent right now. Call wait_for_work again."}
@@ -234,6 +245,7 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
         member = _member(ctx)
         run = owned_run(member, run_id)
         with policy(member, run_id, "scan_repo"):
+            engine.scan_context(run_id)
             dest = settings.workspaces_dir / run_id
             sha = await anyio.to_thread.run_sync(sync_workspace, run["repo_url"], dest, run["base_branch"],
                                                  settings.git_token)
@@ -388,13 +400,14 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
 
     @mcp.tool()
     async def wait_for_approval(run_id: str, ctx: Context, timeout_seconds: int = 45) -> dict[str, Any]:
-        """Wait while a human decides at an approval gate. Call again while status is still waiting_approval."""
+        """Wait while a human decides at an approval gate.
+        Call again while status is still waiting_approval."""
         member = _member(ctx)
         with policy(member, run_id, "wait_for_approval"):
             deadline = anyio.current_time() + max(5, min(timeout_seconds, 55))
             while True:
                 state = engine.approval_status(run_id)
-                if state["status"] != "waiting_approval" or anyio.current_time() >= deadline:
+                if state["status"] != WAITING or anyio.current_time() >= deadline:
                     return tracked(run_id, state)
                 await anyio.sleep(2)
 
@@ -426,10 +439,16 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
                 def on_event(kind: str, payload: dict[str, Any]) -> None:
                     engine.record_check_event(member, run_id, kind, payload)
 
+                def should_stop() -> bool:
+                    current_run = engine.store.get_run(run_id)
+                    return not current_run or current_run["status"] != ACTIVE
+
                 outcome = await anyio.to_thread.run_sync(
                     functools.partial(run_checks, dest, profile, engine.pipeline.checks, settings.secret_values(),
-                                      capture, scanned_commands=scanned, on_event=on_event)
+                                      capture, scanned_commands=scanned, on_event=on_event, should_stop=should_stop)
                 )
+                if outcome.get("stopped"):
+                    raise HarnessError("Checks stopped: " + engine.guidance(engine.store.get_run(run_id)))
                 return tracked(run_id, engine.record_checks(member, run_id, sha, outcome))
 
     @mcp.tool()
@@ -461,13 +480,27 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
     @mcp.tool()
     def submit_review(run_id: str, checklist: ReviewChecklist, ctx: Context,
                       findings: list[str] | None = None, ui_evidence: list[UiEvidence] | None = None) -> dict[str, Any]:
-        """Record the review result. Any false item, or any failed ui_evidence entry, sends the build back to the
-        build stage with the findings. ui_evidence: one entry per UI acceptance criterion you checked."""
+        """Record the review result. Any false item, or any failed ui_evidence entry, hands the findings to triage,
+        which sends the build back to spec, plan or build. ui_evidence: one entry per UI acceptance criterion you
+        checked."""
         member = _member(ctx)
         owned_run(member, run_id)
         with policy(member, run_id, "submit_review"):
             return tracked(run_id, engine.submit_review(member, run_id, checklist.model_dump(), findings or [],
                                                         [e.model_dump() for e in ui_evidence or []]))
+
+    @mcp.tool()
+    def route_feedback(run_id: str, triage_id: str,
+                       routes: Annotated[list[FeedbackRoute], Field(max_length=MAX_TRIAGE_ITEMS)],
+                       ctx: Context) -> dict[str, Any]:
+        """Triage only: give every item in context.triage.items a level (scope, tasks or code) in one call.
+        The build goes back to the earliest of those stages; feedback for a later stage waits there.
+        Safe to retry with the same triage_id."""
+        member = _member(ctx)
+        owned_run(member, run_id)
+        with policy(member, run_id, "route_feedback"):
+            return tracked(run_id, engine.route_feedback(member, run_id, triage_id,
+                                                         [r.model_dump() for r in routes]))
 
     @mcp.tool()
     def record_pull_request(run_id: str, url: str, number: int, ctx: Context) -> dict[str, Any]:
@@ -491,7 +524,11 @@ def create_mcp(engine: Engine, settings: Settings, run_store: RunStore | None = 
         """Stop and ask a human for help (blocked, unsure, or something unsafe was requested)."""
         member = _member(ctx)
         owned_run(member, run_id)
-        engine.escalate(member, run_id, reason)
+        if not engine.escalate(member, run_id, reason):
+            run = engine.store.get_run(run_id)
+            if run["status"] == "escalated":
+                return tracked(run_id, "Already escalated. Stop working on this build until a human resumes it.")
+            return tracked(run_id, f"Not escalated: the run is '{run['status']}'. {engine.guidance(run)}")
         return tracked(run_id, "Escalated. Stop working on this build until a human resumes it.")
 
     return server
