@@ -9,12 +9,19 @@ import {
 } from "./components";
 import { actorLabel, agentLabel } from "./events";
 import { REPORTS, ReportRow } from "./Report";
-import type { Me, RepoInput, RunEvent, RunView, SeverityCounts, StageView, VersionedEntry } from "./types";
+import type { Me, RepoInput, RunEvent, RunView, SeverityCounts, StageView, UiCheckOutcome, UiEvidence, VersionedEntry } from "./types";
 
 export type Preview = (name: string, url: string) => void;
 
 const TEXT_TYPES = new Set(["md", "txt", "json", "csv", "yaml", "yml", "log", "feature"]);
 const FILE_STATUS: Record<string, string> = { A: "Added", M: "Modified", D: "Deleted", R: "Renamed", C: "Copied" };
+const UI_CHECK_OUTCOME: Record<UiCheckOutcome, { label: string; tone: Tone }> = {
+  passed: { label: "Passed", tone: "success" },
+  no_ui_change: { label: "No UI change", tone: "neutral" },
+  failed: { label: "Failed", tone: "error" },
+  blocked: { label: "Could not open the app", tone: "error" },
+  needs_ui_criteria: { label: "Sent back to spec", tone: "warning" },
+};
 
 const STAGE_META: Record<string, { heading: string; icon: TIconName }> = {
   intake: { heading: "Original requirement", icon: "note" },
@@ -263,7 +270,7 @@ function SpecPanel({ view }: { view: RunView }) {
       {!selected ? <Muted>No spec has been written yet.</Muted> : (
         <div className="br-box-grid">
           <Box title="Acceptance criteria" wide>
-            <ul className="br-ac-list">{selected.acceptance_criteria.map((c) => <li key={c.id}><code>{c.id}</code><span>{c.text}</span></li>)}</ul>
+            <ul className="br-ac-list">{selected.acceptance_criteria.map((c) => <li key={c.id}><code>{c.id}</code><span>{c.text}{c.ui && <span className="br-muted"> (UI, checked in the browser)</span>}</span></li>)}</ul>
           </Box>
           <Box title="Spec file"><code>{selected.path}</code><p className="evrCaptionText">{selected.status === "active" ? "Current version" : `Superseded by ${selected.superseded_by ?? "a newer version"}`}</p></Box>
           <Box title="Change requests">
@@ -363,7 +370,72 @@ function BuildPanel({ view }: { view: RunView }) {
       <Box title={`Changed files (${files.length})`}>
         {files.length ? <ul className="br-changed-files">{files.map((f) => <li key={f.path}><Badge tone={f.status === "A" ? "success" : f.status === "D" ? "error" : "info"} label={FILE_STATUS[f.status.charAt(0)] ?? f.status} /><code>{f.path}</code></li>)}</ul> : <Muted>Appears after the first quality check.</Muted>}
       </Box>
+      <LocalUiCheckBox view={view} />
     </div>
+  );
+}
+
+function LocalUiCheckBox({ view }: { view: RunView }) {
+  const entries = versionsOf(view.run.data.ui_check);
+  const { selected, picked, setPicked } = useVersion(entries);
+  const outcome = selected && UI_CHECK_OUTCOME[selected.outcome];
+  return (
+    <Box title="Local UI check (Playwright)" wide>
+      {!selected ? <Muted>The builder has not recorded a local UI check yet.</Muted> : (
+        <>
+          <VersionToolbar id="ui-check" label="UI check round" entries={entries} picked={picked} setPicked={setPicked} runId={view.run.id} />
+          <p className="evrBodyText2">
+            {outcome && <Badge tone={outcome.tone} label={outcome.label} />} Commit <code>{selected.sha.slice(0, 10)}</code>
+            {selected.at && <span className="br-muted"> · {formatDate(selected.at)}</span>}
+          </p>
+          {selected.ui_files.length > 0 && (
+            <details>
+              <summary>{plural(selected.ui_files.length, "UI file")} changed</summary>
+              <ul className="br-plain-list">{selected.ui_files.map((f) => <li key={f}><code>{f}</code></li>)}</ul>
+            </details>
+          )}
+          <UiEvidenceTable evidence={selected.results} empty={selected.outcome === "no_ui_change" ? "No UI file changed, so no browser walk-through was needed." : "No results recorded."} />
+        </>
+      )}
+    </Box>
+  );
+}
+
+function UiEvidenceTable({ evidence, empty }: { evidence: UiEvidence[]; empty: string }) {
+  if (!evidence.length) return <Muted>{empty}</Muted>;
+  return (
+    <table className="br-mini-table">
+      <thead><tr><th>AC</th><th>Method</th><th className="br-col-inset">Result</th><th>Expected / observed</th><th>Steps</th><th>Note</th></tr></thead>
+      <tbody>{evidence.map((e, i) => (
+        <tr key={i}>
+          <td>{e.ac_id}</td>
+          <td>
+            {e.method === "observed" ? "Observed (browser)" : "Read from code"}
+            {e.source && <div className="br-muted">{e.source === "preview" ? "Preview of the checked commit" : "Local server"}</div>}
+          </td>
+          <td><Badge tone={e.result === "pass" ? "success" : "error"} label={e.result} /></td>
+          <td>
+            {e.expected || e.observed ? (
+              <>
+                <div><span className="br-muted">Expected:</span> {e.expected || "—"}</div>
+                <div><span className="br-muted">Observed:</span> {e.observed || "—"}</div>
+              </>
+            ) : "—"}
+            {e.console_errors?.length ? <div className="br-muted">Console errors: {e.console_errors.join("; ")}</div> : null}
+          </td>
+          <td>
+            {e.steps?.length ? (
+              <details>
+                <summary>{e.steps.length} step{e.steps.length === 1 ? "" : "s"}</summary>
+                <ol>{e.steps.map((s, j) => <li key={j}>{[s.action, s.target, s.value && `"${s.value}"`].filter(Boolean).join(" ")}</li>)}</ol>
+                {e.url && <code>{e.url}</code>}
+              </details>
+            ) : "—"}
+          </td>
+          <td>{e.note || e.blocked_reason || "—"}</td>
+        </tr>
+      ))}</tbody>
+    </table>
   );
 }
 
@@ -512,19 +584,8 @@ function ReviewPanel({ view }: { view: RunView }) {
             {selected.findings.length ? <ul className="br-findings">{selected.findings.map((f, i) => <li key={i}><Icon name="information" size="sm" fill="--evr-content-status-informative-default" />{f}</li>)}</ul> : <Muted>No findings.</Muted>}
           </Box>
           <Box title="UI evidence" wide>
-            {selected.ui_evidence?.length ? (
-              <table className="br-mini-table">
-                <thead><tr><th>AC</th><th>Method</th><th className="br-col-inset">Result</th><th>Note</th></tr></thead>
-                <tbody>{selected.ui_evidence.map((e, i) => (
-                  <tr key={i}>
-                    <td>{e.ac_id}</td>
-                    <td>{e.method === "observed" ? "Observed (browser)" : "Read from code"}</td>
-                    <td><Badge tone={e.result === "pass" ? "success" : "error"} label={sentenceCase(e.result)} /></td>
-                    <td>{e.note || "—"}</td>
-                  </tr>
-                ))}</tbody>
-              </table>
-            ) : <Muted>No UI checks recorded.</Muted>}
+            {selected.ui_files?.length ? <p className="evrBodyText2">{plural(selected.ui_files.length, "UI file")} changed in the checked commit.</p> : null}
+            <UiEvidenceTable evidence={selected.ui_evidence ?? []} empty="No UI checks recorded." />
           </Box>
         </div>
       )}

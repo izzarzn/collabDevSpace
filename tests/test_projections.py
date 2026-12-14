@@ -550,6 +550,31 @@ def test_security_scan_projection():
     assert manifest_["security"]["scan_s"] == 35.5
 
 
+def test_ui_evidence_in_dev_report():
+    evidence = [{"ac_id": "AC-1", "method": "observed", "result": "pass", "source": "preview",
+                 "url": "http://localhost:8080/preview/<redacted>/calculator/",
+                 "steps": [{"action": "click", "target": "button 7"}, {"action": "click", "target": "button ="}],
+                 "expected": "Display shows 7", "observed": "Display shows 7", "console_errors": ["Warn | x"]},
+                {"ac_id": "AC-2", "method": "code_read", "result": "pass"}]
+    events = [{**raw_event("br-1", "review_passed", "review", {"id": "review-v1", "ui_evidence": evidence}), "seq": 1}]
+    report = views.project_dev_report(events, None)
+    assert ("| AC-1 | observed | preview | pass | 2 | Display shows 7 | Display shows 7 | Warn \\| x | - |"
+            in report)
+    assert "| AC-2 | code_read | - | pass | - | - | - | - | - |" in report
+
+
+def test_local_ui_check_in_dev_report():
+    result = {"ac_id": "AC-1", "method": "observed", "result": "fail", "source": "local",
+              "url": "http://localhost:8123/", "steps": [{"action": "click", "target": "button Show"}],
+              "expected": "Balances shown", "observed": "Blank page", "console_errors": []}
+    events = [{**raw_event("br-1", "ui_check_recorded", "build", {
+        "id": "ui_check-v1", "sha": "def5678abc", "outcome": "failed", "passed": False,
+        "ui_files": ["web/Balance.tsx"], "results": [result]}), "seq": 1}]
+    report = views.project_dev_report(events, None)
+    assert "## UI check (local, builder)" in report and "Commit `def5678abc`: failed (1 UI file(s))." in report
+    assert "| AC-1 | observed | fail | http://localhost:8123/ | 1 | Balances shown | Blank page | - | - |" in report
+
+
 def test_path_validation_rejects_bad_segments():
     assert repo_slug("https://github.com/org/repo.git") == "org-repo"
     for bad in ("../evil", "a/b", "", "x" * 101, "slug with space"):

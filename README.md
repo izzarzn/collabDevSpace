@@ -183,7 +183,7 @@ Defined in [pipeline.yaml](pipeline.yaml). The engine enforces this order; agent
 | 5 | `gate_spec` | human (`approve_gate`) | approval | – | – | – |
 | 6 | `plan` | planner | `plan` | `submit_plan` | 15 | `plan`, `tasks`, `analyze` |
 | 7 | `gate_plan` | human (`approve_gate`) | approval | – | – | – |
-| 8 | `build` | builder | – | – | 30 | `implement` |
+| 8 | `build` | builder | `ui_checked` | `submit_ui_check` | 35 | `implement` |
 | 9 | `quality` | fixer | `checks_passed`, `security_passed` | `run_quality_checks`, `submit_security_scan` | 30 | – |
 | 10 | `review` | reviewer | `review_passed` | `submit_review` | 10 | – |
 | 11 | `gate_preview` | human (`approve_gate`, with UI preview) | approval | – | – | – |
@@ -528,6 +528,7 @@ Exposed at `/mcp` by [harness/mcp_server.py](harness/mcp_server.py). Every call 
 | `retrieve_feature_context` / `save_feature_context` | Optional knowledge graph lookup, then confirm the files read |
 | `assess_scope` / `record_clarifications` | Scope decision and the recorded answers or assumptions |
 | `submit_spec` / `submit_plan` | Submit the spec (ACs) and the plan (tasks), validated against the limits |
+| `submit_ui_check` | Builder's local Playwright results for a pushed commit; the harness decides from its diff (`ui_checks.ui_paths`) whether a browser walk-through was needed |
 | `run_quality_checks` | Run build/test/lint/typecheck/secrets on the run branch |
 | `submit_security_scan` | Report KODEM findings |
 | `submit_review` | Review checklist (`acceptance_criteria_tested`, `conventions_followed`, `security_ok`, `no_secrets`), findings, UI evidence |

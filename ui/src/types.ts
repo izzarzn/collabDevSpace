@@ -104,7 +104,7 @@ export interface VersionedEntry {
 
 export interface SpecEntry extends VersionedEntry {
   path: string;
-  acceptance_criteria: { id: string; text: string }[];
+  acceptance_criteria: { id: string; text: string; ui?: boolean }[];
 }
 
 export interface PlanEntry extends VersionedEntry {
@@ -120,7 +120,14 @@ export interface ChecksEntry extends VersionedEntry {
   failed_attempts: number;
   tests: { source?: string | null; passed?: number | null; failed?: number | null; skipped?: number | null; total?: number | null };
   config_changes?: string[];
+  ui_files?: string[];
   artifact_refs: string[];
+}
+
+export interface UiStep {
+  action: string;
+  target?: string;
+  value?: string;
 }
 
 export interface UiEvidence {
@@ -128,6 +135,23 @@ export interface UiEvidence {
   method: "observed" | "code_read";
   result: "pass" | "fail";
   note?: string;
+  url?: string;
+  source?: "preview" | "local";
+  steps?: UiStep[];
+  expected?: string;
+  observed?: string;
+  console_errors?: string[];
+  blocked_reason?: string;
+}
+
+export type UiCheckOutcome = "no_ui_change" | "passed" | "failed" | "blocked" | "needs_ui_criteria";
+
+export interface UiCheckEntry extends VersionedEntry {
+  sha: string;
+  outcome: UiCheckOutcome;
+  passed: boolean;
+  ui_files: string[];
+  results: UiEvidence[];
 }
 
 export interface SecurityFinding {
@@ -171,6 +195,7 @@ export interface ReviewEntry extends VersionedEntry {
   checklist: Record<string, boolean>;
   findings: string[];
   ui_evidence?: UiEvidence[];
+  ui_files?: string[];
 }
 
 export interface RepoProfile {
@@ -199,6 +224,7 @@ export interface Run extends RunBase {
     scope?: ScopeData;
     spec?: SpecEntry[];
     plan?: PlanEntry[];
+    ui_check?: UiCheckEntry[];
     checks?: ChecksEntry[];
     security?: SecurityEntry[];
     security_baseline?: { sha: string; counts: SeverityCounts; scan_durations?: Partial<Record<"open_source" | "code", number>>; artifact_ref?: string | null };

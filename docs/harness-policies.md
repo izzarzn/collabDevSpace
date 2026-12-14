@@ -40,7 +40,7 @@ server side: GitHub only enables the `context,repos,pull_requests,actions` tools
 | `atlassian-mcp-server` | HTTP, OAuth (pick dayforce.atlassian.net) | Yes | conductor, scoper, releaser | Jira story intake, Confluence context, one PR-link comment |
 | `aida-search`, `aida-graph` | HTTP, OAuth, Dayforce VPN | Optional | repo-scout, planner | Dayforce Core code/Confluence search and dependency impact |
 | `sonarqube` | Docker stdio, SonarQube user token (prompted) | Optional | fixer, reviewer | Quality gate and issues as evidence |
-| `playwright` | npx stdio, `--isolated` | Optional | reviewer | Check UI acceptance criteria in a real browser |
+| `playwright` | npx stdio, `--isolated` | Optional (needed for UI criteria while `ui_checks.require_observed` is on) | builder, reviewer | Walk through UI acceptance criteria in a real browser |
 | `chrome-devtools` | npx stdio, `--isolated` | Optional | fixer | Console and network evidence for failing UI tests |
 | `figma` | HTTP, OAuth | Optional | scoper, builder | Design context for a linked frame |
 | `everest` | npx stdio, `@ceridianhcm` scope in user `.npmrc`, VPN | Optional | planner, builder | Correct Everest component APIs |
@@ -69,7 +69,7 @@ Setup (once per developer):
 | repo-scout | search, runCommands | buildroom, aida-search, aida-graph |
 | scoper | search, edit, runCommands | buildroom, atlassian-mcp-server, figma |
 | planner | search, edit, runCommands | buildroom, aida-graph, everest |
-| builder | search, edit, runCommands, todos | buildroom, everest, figma |
+| builder | search, edit, runCommands, todos | buildroom, everest, figma, playwright |
 | fixer | search, edit, runCommands | buildroom, sonarqube, chrome-devtools |
 | reviewer | search, runCommands (no `edit`) | buildroom, sonarqube, playwright |
 | releaser | runCommands, search | buildroom, github, atlassian-mcp-server |
@@ -103,9 +103,11 @@ reports:
 | `assess_scope`, `record_clarifications` | `scope` | Each question round |
 | `submit_spec` | `spec` | After `/speckit.specify` (+ `/speckit.clarify`) |
 | `submit_plan` | `plan` | After `/speckit.plan` → `/speckit.tasks` → `/speckit.analyze` |
+| `submit_ui_check` | `build` | After every push: the Builder's Playwright walk-through on a local server (see UI checks below) |
 | `run_quality_checks` | `quality` | After pushing a commit |
 | `submit_security_scan` | `quality` | After the checks pass: the baseline once per run, then each checked commit |
 | `submit_review` | `review` | After the checklist review |
+| `get_ui_preview` | `review` | Before walking through the UI criteria (`ui: true`) with the Playwright MCP |
 | `record_pull_request` | `pull_request` | After the PR is found or created |
 | `route_feedback` | only while the run is in `triage` | Triage agent, once per triage, with a level for every item |
 
@@ -124,10 +126,11 @@ reports:
 | planner | Everest | The stack is React and the repo uses `@ceridianhcm/*`. Read docs for the needed components. | |
 | builder | Everest | Before using or changing an Everest component. Read only that component. | |
 | builder | Figma | For the frame named in the spec. Read it once. | |
+| builder | Playwright | The pushed commit changed files matching `ui_checks.ui_paths`. Start the app locally, walk through each `ui: true` criterion on `http://localhost:<port>`, log "UI self-check AC-n" and record it with `submit_ui_check` (enforced by `ui_checked`). | Use the preview link |
 | fixer | SonarQube | The failure mentions Sonar/the quality gate, or `sonar-project.properties` exists. Look at changed files only. | Change issue status |
 | fixer | Chrome DevTools | A failing UI/e2e test needs console or network evidence. | |
 | reviewer | SonarQube | The repo has a Sonar project. Read new issues and the gate. | Change issue status |
-| reviewer | Playwright | An acceptance criterion is visible in a web UI and the app starts locally. Report observed vs code-read results. | |
+| reviewer | Playwright | Every criterion with `ui: true`, and the changed screens when `context.ui_changes` lists UI files: open the `get_ui_preview` link (or a local start when no preview exists), do the scenario and record `observed` evidence. | Edit files |
 | releaser | GitHub | Look for an existing PR from the run branch first, then create or update it. | Merge, approve, auto-merge |
 | releaser | Atlassian | The idea has a Jira key and no comment mentions the run id. Add one comment. | Change Jira status |
 | triage | Figma | A feedback item links a Figma frame. Read that frame once to size the change. | Browse other files |
@@ -186,7 +189,7 @@ flowchart LR
 
 | Rule | Value | Behaviour |
 |---|---|---|
-| Stage tool budget | repo_scan 15, scope 20, spec 15, plan 15, build 30, quality 30, review 10, pull_request 10, others 25 | Counts the run owner's Build Room calls while the run is `active` or in `triage`. When the budget is used up, the harness logs `budget_exceeded` and escalates the run. |
+| Stage tool budget | repo_scan 15, scope 20, spec 15, plan 15, build 35, quality 30, review 10, pull_request 10, others 25 | Counts the run owner's Build Room calls while the run is `active` or in `triage`. When the budget is used up, the harness logs `budget_exceeded` and escalates the run. |
 | Fresh budget | on every stage visit, and on human resume | `run.data.usage.<stage>.total_calls` keeps the full history for cost reporting |
 | Unmetered | `escalate`, `wait_for_approval` | Stopping and waiting always work. Gate polling is not counted (the run is not `active`). |
 | Consecutive rejected calls | 3 per stage | A blocked tool, a missing requirement or a validation error each counts. Any successful call resets the counter. |
@@ -254,8 +257,39 @@ playwright config, ruff/mypy/pyright/pytest config, `setup.cfg`, `.github/workfl
 listed; a removed lint or typecheck script still fails as `removed_since_scan`.
 It is a warning: the Reviewer must justify each one.
 
-UI checks use the Playwright MCP only (Reviewer). `submit_review` takes `ui_evidence`
-(`ac_id`, `method: observed|code_read`, `result: pass|fail`, `note`); a `fail` sends the run back to build.
+UI checks use the Playwright MCP only (Builder self-check, Reviewer evidence). The Scoper marks criteria that a user
+checks in a web page with `ui: true`. `submit_review` takes `ui_evidence` (`ac_id`, `method: observed|code_read`,
+`result: pass|fail`, `note`, `url`, `steps`, `expected`, `observed`, `console_errors`, `blocked_reason`); a `fail`
+hands the findings to triage. With `ui_checks.require_observed: true` (pipeline.yaml):
+
+| Rule | Behaviour |
+|---|---|
+| Coverage | Every `ui: true` criterion needs an entry, otherwise `submit_review` is rejected. |
+| Observed | Needs `url`, at least one step and `observed`. The url must be a `get_ui_preview` link of this run on the commit that passed the checks (`source: preview`) or a localhost URL (`source: local`); anything else is rejected. |
+| Preview token | Redacted (`/preview/<redacted>/...`) before the evidence is stored: the link is a live read grant for an hour. |
+| Blocked | `code_read` on a UI criterion needs `blocked_reason` and escalates the run (unless the review fails anyway). A human makes the UI reachable and resumes. |
+| Console errors | Stored with the evidence and listed as findings; they do not fail the review on their own. |
+| Trust | The harness checks where the Reviewer looked and what it recorded. VS Code calls the Playwright MCP directly, so the browser calls themselves are agent-reported; the preview and release gates are the backstop. |
+| UI change | The checks entry keeps `ui_files`: changed files of the checked commit matching `ui_checks.ui_paths` (`context.ui_changes`). If there are any and no criterion has `ui: true`, the review fails and a scope-only triage item sends the run back to the spec. |
+
+Local UI check (Builder). The `build` stage requires `ui_checked` (switch: `ui_checks.require_local_check`).
+After pushing, the Builder calls `submit_ui_check(run_id, commit_sha, results)`; `results` uses the `ui_evidence`
+shape. The harness syncs its workspace to the commit (it must be on the run branch), diffs it against
+`repo_profile.base_sha` and matches the changed files (old and new path of renames) against `ui_checks.ui_paths`
+(case-insensitive `fnmatch`, `*` also matches `/`; default `*.html`, `*.htm`, `*.css`, `*.scss`, `*.sass`, `*.less`,
+`*.jsx`, `*.tsx`, `*.vue`, `*.svelte`).
+
+| Outcome | When | Behaviour |
+|---|---|---|
+| `no_ui_change` | No changed file matches | Passes; no browser walk-through needed |
+| `needs_ui_criteria` | UI files changed, no `ui: true` criterion | A scope-only triage item sends the run back to the spec (change request) |
+| `failed` | A result is `fail` | Stays in build: fix, push, check again |
+| `blocked` | A UI criterion is `code_read` with `blocked_reason` (and nothing failed) | Escalates the run |
+| `passed` | Every `ui: true` criterion observed and passing | `ui_checked` is met |
+
+The coverage and observed rules above apply; urls must be on localhost (`source: local`). Each call adds a
+version of `ui_check` and a `ui_check_recorded` event (dashboard build panel "Local UI check", dev report section
+"UI check (local, builder)"). Going back to build (triage, rejected gate) supersedes the check, so it is redone.
 
 KODEM security scan (same stage, after the checks pass). The Fixer follows
 `.github/prompts/kodem-security-scan.prompt.md` on the developer's machine and reports with
@@ -285,7 +319,7 @@ terminal, and Opengrep downloaded once so SAST never prompts.
 | "A prior yes does not authorize a changed payload" (12) | A change request cancels the pending approval and clears later results. A rejection sends the run back and needs approval again. |
 | Implement only approved scope; keep checks honest (07) | Builder follows the approved tasks.md. Fixer never skips or deletes tests, never lowers thresholds and never changes Sonar issue status. |
 | Independent review (07) | The AI reviewer is evidence only. The builder who started the build approves the release; the merge on GitHub still follows the repo's own review rules. |
-| Distinguish observed results from agent reports (07) | Reviewer records `ui_evidence` per UI criterion as `observed` (Playwright) or `code_read`. Checks run on the server, on the pushed commit. |
+| Distinguish observed results from agent reports (07) | Reviewer records `ui_evidence` per UI criterion as `observed` (Playwright, with url, steps and the observed result on the checked commit's preview) or `code_read` (escalates for UI criteria). Checks run on the server, on the pushed commit. |
 | Stop when failure repeats without progress (07, 12) | `max_consecutive_errors`, the tool budget and the check retry limit all escalate to a human |
 | Receipt before retrying an outward write (14) | `start_run` `client_key`, a single PR per run, a Jira comment only if none mentions the run id |
 | Budgets, work limits, stop controls (12, "proposed autonomy") | Stage tool budgets, size limits (5 AC / 8 tasks / ~10 files) and `escalate` |
@@ -438,7 +472,8 @@ Changes:
 ### Iteration 4 (2026-12-09)
 Decisions:
 - `lint` and `typecheck` are mandatory when detected and not run otherwise (`checks.required_if_detected`).
-- Playwright stays MCP-only (Reviewer evidence). KODEM stays an IDE extension used by the build owner
+- Playwright stays MCP-only (Builder self-check, Reviewer evidence enforced per `ui: true` criterion). KODEM stays
+  an IDE extension used by the build owner
   (superseded in iteration 5).
 - Quality config changes are a warning for the Reviewer, not a failure.
 
@@ -468,3 +503,18 @@ Changes:
   run data), live attempt-progress views (the Activity feed shows each `check_step`), `package.json` and
   `pyproject.toml` from `config_changes`.
 - The Repo Scout no longer escalates when the KODEM CLI is missing; it warns, and the quality stage escalates.
+
+### Iteration 6 (2026-12-14): local UI check on every UI change (specs/010-ui-local-check)
+Decisions:
+- The harness, not the agent, decides what a UI change is: the pushed commit's changed files matching
+  `ui_checks.ui_paths`.
+- The Builder must record a passing local Playwright check before leaving `build`; the Reviewer is held to the same
+  rule. UI changes without `ui: true` criteria go back to the spec. No screenshots, no new dependency.
+
+Changes:
+- `pipeline.yaml`: `build` requires `ui_checked`, allows `submit_ui_check`, budget 35; `ui_checks.require_local_check`
+  and `ui_checks.ui_paths`.
+- `harness/workflow.py`, `harness/mcp_server.py`: `submit_ui_check`, `record_ui_check`, versioned `ui_check`,
+  `ui_files` on checks and review, `context.ui_check` (build) and `context.ui_changes` (review).
+- Views and UI: "Local UI check" box in the build panel (shared table with the review panel), dev report section.
+- Agents: Builder step order (push, local walk-through, `submit_ui_check`, advance); Reviewer and Scoper notes.

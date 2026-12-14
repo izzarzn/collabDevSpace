@@ -35,7 +35,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from .policy import HarnessError
 from .repo import capture_changed_files, head_sha
@@ -75,6 +75,8 @@ MEDIA_TYPES = {
 
 BASE_TAG = re.compile(r"<base\b[^>]*>", re.IGNORECASE)
 HEAD_TAG = re.compile(r"<head\b[^>]*>", re.IGNORECASE)
+PREVIEW_PATH = re.compile(r"^/preview/([A-Za-z0-9_-]+)(/.*)?$")
+LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
 
 SHIM = """(function(){var C=%s;
 function mem(seed){var d={};Object.keys(seed||{}).forEach(function(k){d[k]=String(seed[k])});return{
@@ -299,6 +301,35 @@ class PreviewServer:
             "pages": pages, "entry": entry, "url": f"/preview/{token}/", "expires_in": LINK_TTL_SECONDS,
             "mocks": len(config.get("mocks", [])), "scoped": scoped,
         }
+
+    def evidence_url(self, url: str, run_id: str, sha: str | None) -> tuple[str, str]:
+        """Where a UI criterion was observed: ('preview', url with the token redacted) for a preview link of this
+        run on the checked commit, or ('local', url) for a server on the reviewer's machine."""
+        parts = urlsplit(url.strip())
+        try:
+            host, port = parts.hostname, parts.port
+        except ValueError:
+            host, port = None, None
+        if parts.scheme not in ("http", "https") or not host:
+            raise HarnessError(f"ui_evidence url '{url[:120]}' is not an http(s) URL.")
+        netloc = (f"[{host}]" if ":" in host else host) + (f":{port}" if port else "")
+        match = PREVIEW_PATH.match(parts.path)
+        if match:
+            with self._lock:
+                link = self._links.get(match.group(1))
+            if link is None or link.run_id != run_id:
+                raise HarnessError("Unknown or expired preview link in ui_evidence. Call get_ui_preview again and "
+                                   "check the criterion in the new link.")
+            if not sha or link.sha != sha:
+                raise HarnessError("The preview link shows another commit than the one that passed the checks. "
+                                   "Call get_ui_preview again.")
+            # The token is a live read grant: never store it in events or the dashboard.
+            path = "/preview/<redacted>" + (match.group(2) or "/")
+            return "preview", urlunsplit((parts.scheme, netloc, path, parts.query, parts.fragment))
+        if host in LOCAL_HOSTS:
+            return "local", urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        raise HarnessError("ui_evidence url must be the get_ui_preview link (or a page under it), or a "
+                           "localhost URL when no preview is available.")
 
     def _link(self, token: str) -> _Link:
         now = time.time()

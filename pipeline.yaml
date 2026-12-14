@@ -64,7 +64,11 @@ stages:
     title: Build (tests first)
     agent: builder
     speckit: [implement]
-    tool_budget: 30
+    # ui_checked: submit_ui_check on the pushed commit. When it changed UI files (ui_checks.ui_paths), every
+    # ui: true criterion was walked through with the Playwright MCP on a local server and passed.
+    requires: [ui_checked]
+    tools: [submit_ui_check]
+    tool_budget: 35
 
   - id: quality
     title: Quality checks and security scan
@@ -77,8 +81,9 @@ stages:
     title: AI review
     agent: reviewer
     requires: [review_passed]
-    tools: [submit_review]
-    tool_budget: 10
+    # get_ui_preview: link to the UI built from the checked commit, walked through with the Playwright MCP.
+    tools: [submit_review, get_ui_preview]
+    tool_budget: 12
 
   # UI preview gate: the approver opens the built UI (the checked commit, sandboxed) in the dashboard.
   # Approve to raise the pull request; reject with a comment to send the build back to the Builder with it.
@@ -156,6 +161,20 @@ security:
   # Failed scan rounds before the run is escalated to a human.
   max_rounds: 3
 
+# UI acceptance criteria (ui: true in the spec), checked with the Playwright MCP by the Builder (local server,
+# submit_ui_check) and the Reviewer (preview link or local server, submit_review).
+ui_checks:
+  # true:  submit_review needs ui_evidence for every UI criterion. 'observed' entries need the url (get_ui_preview
+  #        link or localhost), the steps and what the page showed; a 'code_read' UI criterion needs a
+  #        blocked_reason and escalates the run.
+  # false: ui_evidence is optional and free-form.
+  require_observed: true
+  # true: the build stage needs a passing submit_ui_check. UI files changed without a ui: true criterion send
+  #       the run back to the spec; a failing result keeps it in build; a blocked one escalates.
+  require_local_check: true
+  # Changed files that make a build a UI change (case-insensitive; '*' also matches '/', e.g. 'web/*').
+  ui_paths: ["*.html", "*.htm", "*.css", "*.scss", "*.sass", "*.less", "*.jsx", "*.tsx", "*.vue", "*.svelte"]
+
 # Spec-Driven Development with GitHub Spec Kit (AIDLC: specify -> clarify -> plan -> tasks -> analyze -> implement).
 sdd:
   # ON/OFF switch for `specify init`.
@@ -210,7 +229,7 @@ agents:
     mcp: [buildroom, aida-graph, everest]
   builder:
     tools: [search, edit, runCommands, todos]
-    mcp: [buildroom, everest, figma]
+    mcp: [buildroom, everest, figma, playwright]
   fixer:
     tools: [search, edit, runCommands]
     mcp: [buildroom, sonarqube, chrome-devtools]

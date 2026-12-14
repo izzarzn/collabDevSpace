@@ -106,6 +106,8 @@ def assess_scope(
 class AcceptanceCriterion(BaseModel):
     id: str
     text: str = Field(min_length=5, max_length=1000)
+    ui: bool = Field(False, description="true when a user checks this criterion in a web page (the Reviewer "
+                                        "then walks through it in a browser)")
 
     @field_validator("id")
     @classmethod

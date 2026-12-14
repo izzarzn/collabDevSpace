@@ -265,10 +265,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     store.add_commit_hook(run_store.mirror)
     store.add_commit_hook(lambda _events: broadcaster.publish(EVENTS_TOPIC))
     fallback = TriageFallback(engine) if pipeline.remediation.triage and pipeline.remediation.fallback_seconds else None
-    mcp = create_mcp(engine, settings, run_store)
+    previews = PreviewServer(settings.workspaces_dir)
+    mcp = create_mcp(engine, settings, run_store, previews=previews)
     mcp_app = mcp.streamable_http_app(stateless_http=True, json_response=True, host="0.0.0.0")
     teams = build_notifications(store, settings)
-    previews = PreviewServer(settings.workspaces_dir)
 
     def sync_all_runs() -> None:
         """Repair the JSONL mirror after a crash and rebuild missing views."""

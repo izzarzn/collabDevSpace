@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from harness.policy import HarnessError
 from harness.preview import PreviewNotFound, PreviewServer
 
 
@@ -174,3 +175,22 @@ def test_not_available_without_passed_checks_or_after_commit_moves(angular_ws):
     server._links[token].head_checked = 0
     with pytest.raises(PreviewNotFound):
         server.file(token, "index.html")
+
+
+def test_evidence_urls_are_tied_to_the_run_and_checked_commit(angular_ws):
+    ws, sha = angular_ws
+    server, _, token = open_preview(ws, sha)
+    url = f"http://user:pw@localhost:8080/preview/{token}/dashboard?tab=1#top"
+    assert server.evidence_url(url, ws.name, sha) == (
+        "preview", "http://localhost:8080/preview/<redacted>/dashboard?tab=1#top")
+    assert server.evidence_url("http://127.0.0.1:8123/calculator/", ws.name, sha) == (
+        "local", "http://127.0.0.1:8123/calculator/")
+    for bad_url, run_id, checked in (
+        (url, "br-other", sha),                                       # another run's link
+        (url, ws.name, "0" * 40),                                     # not the checked commit
+        ("http://localhost:8080/preview/unknown/", ws.name, sha),     # unknown or expired link
+        ("https://example.com/app", ws.name, sha),                    # not the preview, not local
+        ("file:///C:/app/index.html", ws.name, sha),
+    ):
+        with pytest.raises(HarnessError):
+            server.evidence_url(bad_url, run_id, checked)
